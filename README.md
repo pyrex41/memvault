@@ -13,6 +13,7 @@ Your agent can reach it from the CLI, over MCP (Claude Code, Cowork, Goose, Open
 - **Datalog decides what's current.** Ascent rules in `src/datalog.rs` derive the semantic views — active lessons, everything superseded (transitively), ungrounded lessons with no session provenance, active contradiction pairs, and project context followed across wikilinks — plus the tree's pending compactions. The results land in SQLite and as readable Markdown mirrors in `_views/` alongside the chronological timelines.
 - **A zoom tree over time.** Each session gets a monotonic `session_seq` in `global` and `project:<name>` scopes, starts as a leaf with a one-line summary, and neighboring leaves fold into aligned power-of-two parent summaries. There is no hard byte cap on the view: `timeline` shows the prefix-stable recent past, `zoom` opens any merged node back into its two children or the full transcript plus derived lessons, `pending_compactions` lists ready sibling pairs, and `put_tree_node` folds them. No LLM API key is needed inside memvault — your agent writes the summaries. Detail fades with age, nothing is lost.
 - **Three ways in.** The CLI for you, MCP over stdio for agents, and HTTP on localhost for everything else. They all read the same indexes, and writes through MCP or HTTP refresh the views immediately.
+- **Breadcrumbs when agents get stuck.** `_feedback/usage-log.md` is an append-only, human-readable log of comments, issues, ideas, and frustrations left from any surface. MCP tool errors are logged there automatically too. It is excluded from search indexing, synced with your vault, and easy to read when deciding what to fix next.
 
 The design is in the source. Start with `src/datalog.rs` (the rules), `src/tree.rs` (the zoom tree), `src/parser.rs` (what frontmatter means), and `src/vault.rs` (how scanning, indexing, and views fit together); `src/mcp.rs` and `src/http.rs` are the two server surfaces.
 
@@ -74,7 +75,7 @@ Add `.mem/` to your vault's `.gitignore` (or Syncthing's `.stignore`) so the Tan
 
 Every harness runs the same command — `memvault --vault <vault> mcp` — as a local stdio MCP server. Use absolute paths in config files; relative ones break when the agent starts in a different directory.
 
-MCP exposes ten tools:
+MCP exposes eleven tools:
 
 | Tool | What it does |
 | :--- | :--- |
@@ -88,6 +89,7 @@ MCP exposes ten tools:
 | `zoom` | Expand a merged node into its children, or `span=1` for the raw transcript |
 | `put_tree_node` | Write a leaf or merged summary node |
 | `pending_compactions` | List sibling pairs ready to merge |
+| `leave_feedback` | Append a comment, issue, or frustration to `_feedback/usage-log.md` |
 
 ### The memory protocol
 
@@ -108,6 +110,10 @@ Paste this into your agent's global instructions so it actually uses the memory:
 - **End of session:** Call `archive_session` with a rich `summary` (which seeds the
   `level=0` tree leaf immediately). Optionally call `pending_compactions` and merge
   ready sibling pairs with `put_tree_node`.
+- **Leave breadcrumbs:** When a tool is confusing, slow, or broken, call
+  `leave_feedback` with `kind` (`issue`, `frustration`, `idea`, `feedback`, or
+  `praise`), `message`, and optional `context` describing what you were trying to do.
+  MCP tool errors are recorded automatically, so you only need to log the human parts.
 ```
 
 ### Claude Code
@@ -195,7 +201,7 @@ Edit Claude Desktop's MCP config — `~/Library/Application Support/Claude/claud
 }
 ```
 
-Restart Claude Desktop and check that all ten tools show up in Cowork. Paste the [memory protocol](#the-memory-protocol) into your Cowork global or folder instructions. Because `record_lesson`, `archive_session`, and `put_tree_node` refresh the SQLite views and `_views/*.md` themselves, Cowork stays in sync without shell hooks.
+Restart Claude Desktop and check that all eleven tools show up in Cowork. Paste the [memory protocol](#the-memory-protocol) into your Cowork global or folder instructions. Because `record_lesson`, `archive_session`, and `put_tree_node` refresh the SQLite views and `_views/*.md` themselves, Cowork stays in sync without shell hooks.
 
 ### Goose
 
@@ -256,6 +262,8 @@ Use `memvault` (vault set via `$MEMVAULT_DIR`):
 - Write leaf or merged node: `memvault put-node --scope project:<repo> --level <L> --start-seq <N> --summary "<text>"`
 - Record lesson: `memvault add-lesson --id "<slug>" --title "<title>" --project "<repo>" --sources "<session-id>" --supersedes "<old-id>" --body "<markdown>"`
 - Archive session: `memvault log-session --id "<YYYY-MM-DD-slug>" --title "<title>" --project "<repo>" --summary "<leaf-summary>" --body "<markdown>"`
+- Leave feedback: `memvault feedback "<what was frustrating>" --kind issue --project "<repo>" --context "<tool or command>"`
+- Read recent feedback: `memvault feedback --list --limit 50`
 ```
 
 ## Multiple machines and HTTP mode
@@ -268,7 +276,7 @@ Use `memvault` (vault set via `$MEMVAULT_DIR`):
 memvault --vault /path/to/vault serve --bind 100.x.y.z:7777
 ```
 
-Endpoints: `GET /health`, `POST /rebuild`, `GET /search`, `GET /notes/:id`, `GET /views/:kind`, `POST /lessons`, `POST /sessions`, `GET /timeline`, `GET /zoom`, `POST /tree-nodes`, `GET /pending-compactions`.
+Endpoints: `GET /health`, `POST /rebuild`, `GET /search`, `GET /notes/:id`, `GET /views/:kind`, `POST /lessons`, `POST /sessions`, `GET /timeline`, `GET /zoom`, `POST /tree-nodes`, `GET /pending-compactions`, `GET /feedback`, `POST /feedback`.
 
 ## Windows
 
@@ -363,6 +371,21 @@ The other harnesses use the same configs as above, with escaped backslashes in J
 - **Pi:** `%USERPROFILE%\.pi\agent\AGENTS.md`, using the CLI block above.
 
 Two Windows gotchas: don't share `.mem/` between Windows and WSL2 over `/mnt/c` — SQLite WAL and Tantivy mmap don't mix well across 9P, so keep separate `.mem/` directories or use `memvault serve` on one side. If rebuilds feel slow, add a Windows Security exclusion for `.mem\`.
+
+## Leave breadcrumbs for improvement
+
+Memvault keeps an append-only usage log at `_feedback/usage-log.md` in your vault. It is deliberately plain Markdown — no database to query, no API key, and it syncs with the rest of the vault. Search indexing skips `_feedback/`, so feedback never shows up as a lesson.
+
+Any surface can append to it:
+
+```sh
+memvault feedback "search --tier lesson ignored --project" \
+  --kind issue --project memvault --agent claude-code --context "search --tier lesson"
+
+memvault feedback --list --limit 20
+```
+
+From MCP, call `leave_feedback` with `message`, optional `kind` (`feedback`, `issue`, `frustration`, `idea`, `praise`), `project`, `agent`, and `context`. Over HTTP, `POST /feedback` with the same JSON fields; `GET /feedback?limit=20` reads them back. MCP tool errors are appended automatically with `kind: "error"` and the failing tool name as `context`, so a stuck agent leaves a trail even if it never writes a comment.
 
 ## Check that it works
 

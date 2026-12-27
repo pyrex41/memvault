@@ -40,6 +40,7 @@ impl VaultEngine {
         fs::create_dir_all(self.root.join("raw").join("sessions"))?;
         fs::create_dir_all(self.root.join("lessons"))?;
         fs::create_dir_all(self.root.join("_views"))?;
+        fs::create_dir_all(self.root.join(crate::feedback::FEEDBACK_DIR))?;
         fs::create_dir_all(self.root.join(".mem"))?;
         Ok(())
     }
@@ -50,7 +51,11 @@ impl VaultEngine {
             .into_iter()
             .filter_entry(|e| {
                 let name = e.file_name().to_string_lossy();
-                name != ".mem" && name != ".git" && name != ".obsidian" && name != "_views"
+                name != ".mem"
+                    && name != ".git"
+                    && name != ".obsidian"
+                    && name != "_views"
+                    && name != crate::feedback::FEEDBACK_DIR
             })
             .filter_map(|e| e.ok())
         {

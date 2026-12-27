@@ -1,4 +1,5 @@
 pub mod datalog;
+pub mod feedback;
 pub mod http;
 pub mod import;
 pub mod mcp;

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use memvault::feedback::FeedbackEntry;
 use memvault::http;
 use memvault::import::import_claude_jsonl;
 use memvault::mcp;
@@ -125,6 +126,23 @@ enum Commands {
         path: PathBuf,
         #[arg(long)]
         project: Option<String>,
+    },
+    /// Leave a feedback/issue breadcrumb, or read recent ones with --list
+    Feedback {
+        #[arg(required_unless_present = "list")]
+        message: Option<String>,
+        #[arg(long, default_value = "feedback")]
+        kind: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        context: Option<String>,
+        #[arg(long)]
+        list: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
     },
     /// Run JSON-RPC 2.0 MCP server over stdio
     Mcp,
@@ -254,6 +272,33 @@ async fn main() -> Result<()> {
         Commands::ImportClaude { path, project } => {
             let ids = import_claude_jsonl(&engine, &path, project.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&ids)?);
+        }
+        Commands::Feedback {
+            message,
+            kind,
+            project,
+            agent,
+            context,
+            list,
+            limit,
+        } => {
+            if list {
+                let entries = engine.read_feedback(Some(limit))?;
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else {
+                let mut entry = FeedbackEntry::new("cli", &kind, message.unwrap_or_default());
+                entry.project = project;
+                entry.agent = agent;
+                entry.context = context;
+                let path = engine.leave_feedback(&entry)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "saved": path.display().to_string(),
+                        "entry": entry,
+                    }))?
+                );
+            }
         }
         Commands::Mcp => {
             mcp::run_stdio_server(&engine)?;

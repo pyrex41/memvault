@@ -1,3 +1,4 @@
+use crate::feedback::FeedbackEntry;
 use crate::model::{NoteTier, SearchEngine, SearchQuery};
 use crate::vault::VaultEngine;
 use anyhow::Result;
@@ -80,6 +81,20 @@ struct ArchiveSessionReq {
     body: String,
 }
 
+#[derive(Deserialize)]
+struct FeedbackReq {
+    message: String,
+    kind: Option<String>,
+    project: Option<String>,
+    agent: Option<String>,
+    context: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FeedbackParams {
+    limit: Option<usize>,
+}
+
 pub async fn serve(engine: VaultEngine, bind: &str) -> Result<()> {
     let state = Arc::new(engine);
     let app = Router::new()
@@ -94,6 +109,7 @@ pub async fn serve(engine: VaultEngine, bind: &str) -> Result<()> {
         .route("/zoom", get(handle_zoom))
         .route("/tree-nodes", post(handle_put_node))
         .route("/pending-compactions", get(handle_pending))
+        .route("/feedback", post(handle_post_feedback).get(handle_get_feedback))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -232,4 +248,35 @@ async fn handle_pending(
         .pending_compactions(p.scope.as_deref())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({ "pending": pending })))
+}
+
+async fn handle_post_feedback(
+    State(engine): State<Arc<VaultEngine>>,
+    Json(req): Json<FeedbackReq>,
+) -> Result<Json<Value>, StatusCode> {
+    if req.message.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut entry = FeedbackEntry::new(
+        "http",
+        req.kind.as_deref().unwrap_or("feedback"),
+        req.message,
+    );
+    entry.project = req.project;
+    entry.agent = req.agent;
+    entry.context = req.context;
+    let path = engine
+        .leave_feedback(&entry)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "saved": path.display().to_string(), "entry": entry })))
+}
+
+async fn handle_get_feedback(
+    State(engine): State<Arc<VaultEngine>>,
+    Query(p): Query<FeedbackParams>,
+) -> Result<Json<Value>, StatusCode> {
+    let entries = engine
+        .read_feedback(p.limit)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "entries": entries })))
 }

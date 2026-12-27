@@ -1,3 +1,4 @@
+use crate::feedback::FeedbackEntry;
 use crate::model::{NoteTier, SearchEngine, SearchQuery};
 use crate::vault::VaultEngine;
 use anyhow::Result;
@@ -35,13 +36,23 @@ pub fn run_stdio_server(engine: &VaultEngine) -> Result<()> {
             continue;
         }
 
-        let response = match handle_method(engine, method, params) {
+        let response = match handle_method(engine, method, &params) {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(e) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32000, "message": e.to_string() }
-            }),
+            Err(e) => {
+                // Leave a breadcrumb whenever an agent hits friction, so the
+                // usage log records what confused or broke it.
+                let mut entry = FeedbackEntry::new("mcp", "error", e.to_string());
+                entry.context = Some(match params.get("name").and_then(|v| v.as_str()) {
+                    Some(tool) => format!("{method}: {tool}"),
+                    None => method.to_string(),
+                });
+                let _ = engine.leave_feedback(&entry);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": e.to_string() }
+                })
+            }
         };
 
         writeln!(stdout, "{response}")?;
@@ -51,7 +62,7 @@ pub fn run_stdio_server(engine: &VaultEngine) -> Result<()> {
     Ok(())
 }
 
-fn handle_method(engine: &VaultEngine, method: &str, params: Value) -> Result<Value> {
+fn handle_method(engine: &VaultEngine, method: &str, params: &Value) -> Result<Value> {
     match method {
         "initialize" => Ok(json!({
             "protocolVersion": "2024-11-05",
@@ -192,13 +203,32 @@ fn handle_method(engine: &VaultEngine, method: &str, params: Value) -> Result<Va
                             "scope": { "type": "string" }
                         }
                     }
+                },
+                {
+                    "name": "leave_feedback",
+                    "description": "Append a comment, issue, frustration, or idea to the vault's append-only usage feedback log (_feedback/usage-log.md) so memvault can be improved.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "message": { "type": "string", "description": "What happened or what should be improved" },
+                            "kind": {
+                                "type": "string",
+                                "enum": ["feedback", "issue", "frustration", "idea", "praise"],
+                                "default": "feedback"
+                            },
+                            "project": { "type": "string" },
+                            "agent": { "type": "string", "description": "Which agent or harness left this note, e.g. claude-code" },
+                            "context": { "type": "string", "description": "Tool name, query, or error that prompted the note" }
+                        },
+                        "required": ["message"]
+                    }
                 }
             ]
         })),
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let payload = dispatch_tool(engine, name, args)?;
+            let payload = dispatch_tool(engine, name, &args)?;
             Ok(json!({
                 "content": [{
                     "type": "text",
@@ -221,7 +251,7 @@ fn str_vec(v: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn dispatch_tool(engine: &VaultEngine, name: &str, args: Value) -> Result<Value> {
+fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value> {
     match name {
         "search_lessons" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -329,6 +359,22 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: Value) -> Result<Value>
             let scope = args.get("scope").and_then(|v| v.as_str());
             let pending = engine.pending_compactions(scope)?;
             Ok(json!({ "pending": pending }))
+        }
+        "leave_feedback" => {
+            let message = args.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            if message.trim().is_empty() {
+                anyhow::bail!("leave_feedback requires a non-empty message");
+            }
+            let mut entry = FeedbackEntry::new(
+                "mcp",
+                args.get("kind").and_then(|v| v.as_str()).unwrap_or("feedback"),
+                message,
+            );
+            entry.project = args.get("project").and_then(|v| v.as_str()).map(String::from);
+            entry.agent = args.get("agent").and_then(|v| v.as_str()).map(String::from);
+            entry.context = args.get("context").and_then(|v| v.as_str()).map(String::from);
+            let path = engine.leave_feedback(&entry)?;
+            Ok(json!({ "saved": path.display().to_string(), "entry": entry }))
         }
         other => anyhow::bail!("unknown tool: {other}"),
     }
