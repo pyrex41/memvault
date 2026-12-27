@@ -31,7 +31,6 @@ pub fn run_stdio_server(engine: &VaultEngine) -> Result<()> {
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        // Notifications have no id and expect no response.
         if id.is_none() {
             continue;
         }
@@ -57,7 +56,7 @@ fn handle_method(engine: &VaultEngine, method: &str, params: Value) -> Result<Va
         "initialize" => Ok(json!({
             "protocolVersion": "2024-11-05",
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "memvault", "version": "0.1.0" }
+            "serverInfo": { "name": "memvault", "version": "0.2.0" }
         })),
         "tools/list" => Ok(json!({
             "tools": [
@@ -78,7 +77,7 @@ fn handle_method(engine: &VaultEngine, method: &str, params: Value) -> Result<Va
                 },
                 {
                     "name": "search_sessions",
-                    "description": "Search immutable raw session logs for deep provenance or older details.",
+                    "description": "Search immutable raw session transcripts for deep provenance or older details.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -117,13 +116,14 @@ fn handle_method(engine: &VaultEngine, method: &str, params: Value) -> Result<Va
                 },
                 {
                     "name": "archive_session",
-                    "description": "Dump a raw session transcript into raw/sessions/YYYY/MM/ and re-index.",
+                    "description": "Dump a full raw session transcript into raw/sessions/YYYY/MM/ (with optional leaf summary) and re-index.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "id": { "type": "string" },
                             "title": { "type": "string" },
                             "project": { "type": "string" },
+                            "summary": { "type": "string" },
                             "tags": { "type": "array", "items": { "type": "string" } },
                             "body": { "type": "string" }
                         },
@@ -132,7 +132,7 @@ fn handle_method(engine: &VaultEngine, method: &str, params: Value) -> Result<Va
                 },
                 {
                     "name": "query_views",
-                    "description": "Query materialized Datalog views (active, superseded, ungrounded, conflicts, project).",
+                    "description": "Query semantic Datalog materialized views (active, superseded, ungrounded, conflicts, project).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -140,6 +140,57 @@ fn handle_method(engine: &VaultEngine, method: &str, params: Value) -> Result<Va
                             "project": { "type": "string" }
                         },
                         "required": ["kind"]
+                    }
+                },
+                {
+                    "name": "timeline",
+                    "description": "Render the chronological UniiChat-style zoom tree frontier for a scope ('global' or 'project:<name>').",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "scope": { "type": "string" },
+                            "recent_leaves": { "type": "integer" },
+                            "max_chars": { "type": "integer" }
+                        }
+                    }
+                },
+                {
+                    "name": "zoom",
+                    "description": "Zoom into a timeline node: span>1 returns two child summaries (span/2); span==1 pages into the full raw transcript plus linked lessons.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "scope": { "type": "string" },
+                            "start_seq": { "type": "integer" },
+                            "span": { "type": "integer" },
+                            "offset": { "type": "integer" },
+                            "limit": { "type": "integer" }
+                        },
+                        "required": ["start_seq", "span"]
+                    }
+                },
+                {
+                    "name": "put_tree_node",
+                    "description": "Write a leaf (level=0) or merged (level>=1) summary node to the temporal zoom tree (no hard byte cap).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "scope": { "type": "string" },
+                            "level": { "type": "integer" },
+                            "start_seq": { "type": "integer" },
+                            "summary": { "type": "string" }
+                        },
+                        "required": ["scope", "level", "start_seq", "summary"]
+                    }
+                },
+                {
+                    "name": "pending_compactions",
+                    "description": "List Datalog-computed uncompacted leaf sessions and ready-to-merge aligned sibling pairs.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "scope": { "type": "string" }
+                        }
                     }
                 }
             ]
@@ -233,8 +284,16 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: Value) -> Result<Value>
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("session");
             let title = args.get("title").and_then(|v| v.as_str()).unwrap_or(id);
             let project = args.get("project").and_then(|v| v.as_str());
+            let summary = args.get("summary").and_then(|v| v.as_str());
             let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
-            let path = engine.archive_session(id, title, project, &str_vec(&args, "tags"), body)?;
+            let path = engine.archive_session(
+                id,
+                title,
+                project,
+                &str_vec(&args, "tags"),
+                summary,
+                body,
+            )?;
             Ok(json!({ "saved": path.display().to_string() }))
         }
         "query_views" => {
@@ -242,6 +301,34 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: Value) -> Result<Value>
             let project = args.get("project").and_then(|v| v.as_str());
             let rows = engine.list_view(kind, project)?;
             Ok(json!({ "view": kind, "rows": rows }))
+        }
+        "timeline" => {
+            let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("global");
+            let recent_leaves = args.get("recent_leaves").and_then(|v| v.as_u64()).unwrap_or(8) as u32;
+            let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let entries = engine.timeline(scope, recent_leaves, max_chars)?;
+            Ok(json!({ "scope": scope, "entries": entries }))
+        }
+        "zoom" => {
+            let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("global");
+            let start_seq = args.get("start_seq").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let span = args.get("span").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(16000) as usize;
+            engine.zoom(scope, start_seq, span, offset, limit)
+        }
+        "put_tree_node" => {
+            let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("global");
+            let level = args.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let start_seq = args.get("start_seq").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let summary = args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            let node = engine.put_tree_node(scope, level, start_seq, summary)?;
+            Ok(json!({ "node": node }))
+        }
+        "pending_compactions" => {
+            let scope = args.get("scope").and_then(|v| v.as_str());
+            let pending = engine.pending_compactions(scope)?;
+            Ok(json!({ "pending": pending }))
         }
         other => anyhow::bail!("unknown tool: {other}"),
     }

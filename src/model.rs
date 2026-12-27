@@ -33,6 +33,7 @@ pub struct Frontmatter {
     pub title: Option<String>,
     pub tier: Option<String>,
     pub project: Option<String>,
+    pub summary: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -50,6 +51,7 @@ pub struct ParsedNote {
     pub tier: NoteTier,
     pub title: String,
     pub project: Option<String>,
+    pub summary: Option<String>,
     pub tags: Vec<String>,
     pub sources: Vec<String>,
     pub supersedes: Vec<String>,
@@ -93,10 +95,43 @@ pub struct SearchHit {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeNode {
+    pub scope: String,
+    pub level: u32,
+    pub start_seq: u32,
+    pub span: u32,
+    pub summary: String,
+    pub char_len: usize,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingCompaction {
+    pub scope: String,
+    pub kind: String, // "leaf" | "merge"
+    pub level: u32,
+    pub start_seq: u32,
+    pub span: u32,
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineEntry {
+    pub scope: String,
+    pub level: u32,
+    pub start_seq: u32,
+    pub span: u32,
+    pub session_id: Option<String>,
+    pub has_summary: bool,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RebuildStats {
     pub notes_indexed: usize,
     pub active_lessons: usize,
     pub superseded_lessons: usize,
     pub ungrounded_lessons: usize,
     pub conflict_pairs: usize,
+    pub pending_compactions: usize,
 }

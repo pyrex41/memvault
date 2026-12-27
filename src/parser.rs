@@ -11,7 +11,6 @@ fn wikilink_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\[\[([^\[\]|#]+)(?:[#|][^\[\]]*)?\]\]").unwrap())
 }
 
-/// Normalize a wikilink or note reference into a canonical note ID (stem).
 pub fn normalize_ref(raw: &str) -> String {
     let trimmed = raw.trim();
     let stripped = trimmed
@@ -116,6 +115,7 @@ pub fn parse_markdown_file(vault_root: &Path, abs_path: &Path) -> Result<ParsedN
         tier,
         title,
         project: fm.project,
+        summary: fm.summary,
         tags: fm.tags,
         sources,
         supersedes,

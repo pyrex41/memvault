@@ -1,13 +1,14 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use memvault::http;
+use memvault::import::import_claude_jsonl;
 use memvault::mcp;
 use memvault::model::{NoteTier, SearchEngine, SearchQuery};
 use memvault::vault::VaultEngine;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "memvault", about = "Obsidian + Tantivy + SQLite FTS5 + Datalog AI memory workbench")]
+#[command(name = "memvault", about = "Obsidian + Tantivy + SQLite FTS5 + Datalog + Temporal Zoom Tree AI memory workbench")]
 struct Cli {
     /// Path to the Obsidian vault directory
     #[arg(long, env = "MEMVAULT_DIR", default_value = ".")]
@@ -21,7 +22,7 @@ struct Cli {
 enum Commands {
     /// Initialize vault folders (raw/sessions, lessons, _views, .mem)
     Init,
-    /// Rebuild Tantivy, SQLite FTS5, Datalog materialized views, and Obsidian _views/
+    /// Rebuild Tantivy, SQLite FTS5, Datalog semantic + tree views, and Obsidian _views/
     Rebuild,
     /// Search lessons or raw sessions
     Search {
@@ -39,7 +40,7 @@ enum Commands {
     },
     /// Read a single note by ID
     Get { id: String },
-    /// Inspect a Datalog materialized view (active|superseded|ungrounded|conflicts|project)
+    /// Inspect a semantic Datalog view (active|superseded|ungrounded|conflicts|project)
     Views {
         #[arg(long, default_value = "active")]
         kind: String,
@@ -65,7 +66,7 @@ enum Commands {
         #[arg(long)]
         body: String,
     },
-    /// Archive a raw session log and refresh indexes
+    /// Archive a full raw session transcript (with optional leaf summary) and refresh indexes
     LogSession {
         #[arg(long)]
         id: String,
@@ -73,10 +74,57 @@ enum Commands {
         title: String,
         #[arg(long)]
         project: Option<String>,
+        #[arg(long)]
+        summary: Option<String>,
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
         #[arg(long)]
         body: String,
+    },
+    /// Render the chronological UniiChat-style zoom tree frontier
+    Timeline {
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long, default_value_t = 8)]
+        recent_leaves: u32,
+        #[arg(long)]
+        max_chars: Option<usize>,
+    },
+    /// Zoom into a timeline node (span>1 -> two children; span==1 -> raw transcript + derived lessons)
+    Zoom {
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long)]
+        start_seq: u32,
+        #[arg(long, default_value_t = 1)]
+        span: u32,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Max characters to return (0 = unbounded full transcript)
+        #[arg(long, default_value_t = 16000)]
+        limit: usize,
+    },
+    /// Write a leaf (level=0) or merged (level>=1) summary node into the temporal tree
+    PutNode {
+        #[arg(long)]
+        scope: String,
+        #[arg(long)]
+        level: u32,
+        #[arg(long)]
+        start_seq: u32,
+        #[arg(long)]
+        summary: String,
+    },
+    /// List Datalog-computed uncompacted leaves and ready-to-merge sibling pairs
+    PendingCompactions {
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    /// Import Claude Code JSONL transcripts (file or directory) into raw/sessions/
+    ImportClaude {
+        path: PathBuf,
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Run JSON-RPC 2.0 MCP server over stdio
     Mcp,
@@ -158,11 +206,54 @@ async fn main() -> Result<()> {
             id,
             title,
             project,
+            summary,
             tags,
             body,
         } => {
-            let path = engine.archive_session(&id, &title, project.as_deref(), &tags, &body)?;
+            let path = engine.archive_session(
+                &id,
+                &title,
+                project.as_deref(),
+                &tags,
+                summary.as_deref(),
+                &body,
+            )?;
             println!("Archived session to {}", path.display());
+        }
+        Commands::Timeline {
+            scope,
+            recent_leaves,
+            max_chars,
+        } => {
+            let entries = engine.timeline(&scope, recent_leaves, max_chars)?;
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+        }
+        Commands::Zoom {
+            scope,
+            start_seq,
+            span,
+            offset,
+            limit,
+        } => {
+            let res = engine.zoom(&scope, start_seq, span, offset, limit)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::PutNode {
+            scope,
+            level,
+            start_seq,
+            summary,
+        } => {
+            let node = engine.put_tree_node(&scope, level, start_seq, &summary)?;
+            println!("{}", serde_json::to_string_pretty(&node)?);
+        }
+        Commands::PendingCompactions { scope } => {
+            let pending = engine.pending_compactions(scope.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&pending)?);
+        }
+        Commands::ImportClaude { path, project } => {
+            let ids = import_claude_jsonl(&engine, &path, project.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&ids)?);
         }
         Commands::Mcp => {
             mcp::run_stdio_server(&engine)?;

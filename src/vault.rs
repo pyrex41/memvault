@@ -1,10 +1,17 @@
-use crate::datalog::{evaluate_views, MaterializedViews};
-use crate::model::{NoteTier, ParsedNote, RebuildStats, SearchEngine, SearchHit, SearchQuery};
+use crate::datalog::{evaluate_pending_compactions, evaluate_views, MaterializedViews};
+use crate::model::{
+    ParsedNote, PendingCompaction, RebuildStats, SearchEngine, SearchHit, SearchQuery,
+    TimelineEntry, TreeNode,
+};
 use crate::parser::parse_markdown_file;
 use crate::search::TantivyIndex;
 use crate::store::SqliteStore;
+use crate::tree::{
+    compute_session_slots, make_tree_node, render_timeline, seed_frontmatter_leaves, zoom_node,
+};
 use anyhow::Result;
 use chrono::Utc;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -60,14 +67,21 @@ impl VaultEngine {
         self.init_layout()?;
         let notes = self.scan_notes()?;
         let views = evaluate_views(&notes);
+        let slots = compute_session_slots(&notes);
 
         let mut store = SqliteStore::open(&self.db_path())?;
-        store.replace_all(&notes, &views)?;
+        store.replace_semantic_all(&notes, &views)?;
+        store.replace_session_slots(&slots)?;
+        seed_frontmatter_leaves(&store, &notes, &slots)?;
+
+        let existing_keys = store.existing_tree_keys()?;
+        let pending = evaluate_pending_compactions(&slots, &existing_keys);
+        store.replace_pending_compactions(&pending)?;
 
         let tantivy = TantivyIndex::open_or_create(&self.tantivy_dir())?;
         tantivy.rebuild(&notes)?;
 
-        self.export_obsidian_views(&notes, &views)?;
+        self.export_obsidian_views(&store, &notes, &views)?;
 
         Ok(RebuildStats {
             notes_indexed: notes.len(),
@@ -75,15 +89,23 @@ impl VaultEngine {
             superseded_lessons: views.superseded_lessons.len(),
             ungrounded_lessons: views.ungrounded_lessons.len(),
             conflict_pairs: views.conflict_pairs.len(),
+            pending_compactions: pending.len(),
         })
     }
 
-    fn export_obsidian_views(&self, notes: &[ParsedNote], views: &MaterializedViews) -> Result<()> {
+    fn export_obsidian_views(
+        &self,
+        store: &SqliteStore,
+        notes: &[ParsedNote],
+        views: &MaterializedViews,
+    ) -> Result<()> {
         let by_id: HashMap<&str, &ParsedNote> = notes.iter().map(|n| (n.id.as_str(), n)).collect();
         let views_dir = self.root.join("_views");
         fs::create_dir_all(&views_dir)?;
 
-        let mut active_md = String::from("# Active Lessons (Materialized View)\n\n| Lesson | Project | Updated |\n| :--- | :--- | :--- |\n");
+        let mut active_md = String::from(
+            "# Active Lessons (Materialized View)\n\n| Lesson | Project | Updated |\n| :--- | :--- | :--- |\n",
+        );
         for id in &views.active_lessons {
             if let Some(n) = by_id.get(id.as_str()) {
                 active_md.push_str(&format!(
@@ -97,18 +119,47 @@ impl VaultEngine {
         }
         fs::write(views_dir.join("active-lessons.md"), active_md)?;
 
-        let mut conflict_md = String::from("# Active Conflicts (Materialized View)\n\n| Lesson A | Lesson B |\n| :--- | :--- |\n");
+        let mut conflict_md = String::from(
+            "# Active Conflicts (Materialized View)\n\n| Lesson A | Lesson B |\n| :--- | :--- |\n",
+        );
         for (a, b) in &views.conflict_pairs {
             conflict_md.push_str(&format!("| [[{}]] | [[{}]] |\n", a, b));
         }
         fs::write(views_dir.join("conflicts.md"), conflict_md)?;
 
-        let mut ungrounded_md = String::from("# Ungrounded Lessons (Missing Session Provenance)\n\n");
+        let mut ungrounded_md =
+            String::from("# Ungrounded Lessons (Missing Session Provenance)\n\n");
         for id in &views.ungrounded_lessons {
             ungrounded_md.push_str(&format!("- [[{}]]\n", id));
         }
         fs::write(views_dir.join("ungrounded.md"), ungrounded_md)?;
 
+        // Export chronological zoom timelines per scope
+        for scope in store.list_scopes()? {
+            self.export_scope_timeline(store, &scope)?;
+        }
+
+        Ok(())
+    }
+
+    fn export_scope_timeline(&self, store: &SqliteStore, scope: &str) -> Result<()> {
+        let views_dir = self.root.join("_views");
+        fs::create_dir_all(&views_dir)?;
+        let entries = render_timeline(store, scope, 8, None)?;
+        let safe_name = scope.replace(':', "-").replace('/', "_");
+        let mut md = format!("# Timeline: `{scope}` (Materialized Zoom Tree)\n\n");
+        for e in entries {
+            let link = e
+                .session_id
+                .as_deref()
+                .map(|id| format!(" ([[{id}]])"))
+                .unwrap_or_default();
+            md.push_str(&format!(
+                "- `{}+{}`{}: {}\n",
+                e.start_seq, e.span, link, e.text
+            ));
+        }
+        fs::write(views_dir.join(format!("timeline-{safe_name}.md")), md)?;
         Ok(())
     }
 
@@ -123,7 +174,6 @@ impl VaultEngine {
             }
             SearchEngine::Fts5 => store.fts5_search(&q.query, q.tier, fetch_limit)?,
             SearchEngine::Hybrid => {
-                // Reciprocal Rank Fusion (RRF) over Tantivy + SQLite FTS5
                 let tantivy = TantivyIndex::open_or_create(&self.tantivy_dir())?;
                 let t_hits = tantivy.search(&q.query, fetch_limit).unwrap_or_default();
                 let f_hits = store
@@ -163,14 +213,61 @@ impl VaultEngine {
         )
     }
 
-    pub fn get_note(&self, id: &str) -> Result<Option<serde_json::Value>> {
+    pub fn get_note(&self, id: &str) -> Result<Option<Value>> {
         let store = SqliteStore::open(&self.db_path())?;
         store.get_note_full(id)
     }
 
-    pub fn list_view(&self, kind: &str, project: Option<&str>) -> Result<Vec<serde_json::Value>> {
+    pub fn list_view(&self, kind: &str, project: Option<&str>) -> Result<Vec<Value>> {
         let store = SqliteStore::open(&self.db_path())?;
         store.list_view(kind, project)
+    }
+
+    pub fn timeline(
+        &self,
+        scope: &str,
+        recent_leaves: u32,
+        max_chars: Option<usize>,
+    ) -> Result<Vec<TimelineEntry>> {
+        let store = SqliteStore::open(&self.db_path())?;
+        render_timeline(&store, scope, recent_leaves, max_chars)
+    }
+
+    pub fn zoom(
+        &self,
+        scope: &str,
+        start_seq: u32,
+        span: u32,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value> {
+        let store = SqliteStore::open(&self.db_path())?;
+        zoom_node(&store, scope, start_seq, span, offset, limit)
+    }
+
+    pub fn put_tree_node(
+        &self,
+        scope: &str,
+        level: u32,
+        start_seq: u32,
+        summary: &str,
+    ) -> Result<TreeNode> {
+        let node = make_tree_node(scope, level, start_seq, summary)?;
+        let mut store = SqliteStore::open(&self.db_path())?;
+        store.upsert_tree_node(&node)?;
+
+        // Refresh Datalog pending compactions and Obsidian timeline mirror
+        let slots = store.list_session_slots(None)?;
+        let existing_keys = store.existing_tree_keys()?;
+        let pending = evaluate_pending_compactions(&slots, &existing_keys);
+        store.replace_pending_compactions(&pending)?;
+        self.export_scope_timeline(&store, scope)?;
+        Ok(node)
+    }
+
+    pub fn pending_compactions(&self, scope: Option<&str>) -> Result<Vec<PendingCompaction>> {
+        let store = SqliteStore::open(&self.db_path())?;
+        store.list_pending_compactions(scope)
     }
 
     pub fn archive_session(
@@ -179,6 +276,7 @@ impl VaultEngine {
         title: &str,
         project: Option<&str>,
         tags: &[String],
+        summary: Option<&str>,
         body: &str,
     ) -> Result<PathBuf> {
         let now = Utc::now();
@@ -198,6 +296,9 @@ impl VaultEngine {
         );
         if let Some(p) = project {
             md.push_str(&format!("project: {p}\n"));
+        }
+        if let Some(s) = summary {
+            md.push_str(&format!("summary: \"{}\"\n", s.replace('"', "\\\"").replace('\n', " ")));
         }
         if !tags.is_empty() {
             md.push_str(&format!("tags: [{}]\n", tags.join(", ")));

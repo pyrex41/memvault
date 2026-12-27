@@ -1,5 +1,5 @@
 use crate::datalog::MaterializedViews;
-use crate::model::{NoteTier, ParsedNote, SearchHit};
+use crate::model::{NoteTier, ParsedNote, PendingCompaction, SearchHit, TreeNode};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
@@ -45,7 +45,7 @@ impl SqliteStore {
                 PRIMARY KEY (lesson_id, session_id)
             );
 
-            -- SQLite FTS5 full-text index (complements or falls back for Tantivy)
+            -- SQLite FTS5 full-text index
             CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
                 id UNINDEXED,
                 title,
@@ -54,7 +54,7 @@ impl SqliteStore {
                 tokenize = 'porter unicode61'
             );
 
-            -- Materialized Datalog IDB view tables
+            -- Semantic Datalog materialized view tables
             CREATE TABLE IF NOT EXISTS mv_active_lessons (
                 note_id TEXT PRIMARY KEY
             );
@@ -78,12 +78,45 @@ impl SqliteStore {
                 note_b TEXT NOT NULL,
                 PRIMARY KEY (note_a, note_b)
             );
+
+            -- UniiChat-style temporal zoom tree tables (persistent across rebuilds)
+            CREATE TABLE IF NOT EXISTS session_seq (
+                scope TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                session_id TEXT NOT NULL,
+                PRIMARY KEY (scope, seq)
+            );
+
+            CREATE TABLE IF NOT EXISTS tree_nodes (
+                scope TEXT NOT NULL,
+                level INTEGER NOT NULL,
+                start_seq INTEGER NOT NULL,
+                span INTEGER NOT NULL,
+                summary TEXT NOT NULL,
+                char_len INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (scope, level, start_seq)
+            );
+
+            CREATE TABLE IF NOT EXISTS mv_pending_compactions (
+                scope TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                level INTEGER NOT NULL,
+                start_seq INTEGER NOT NULL,
+                span INTEGER NOT NULL,
+                session_id TEXT,
+                PRIMARY KEY (scope, level, start_seq)
+            );
             "#,
         )?;
         Ok(Self { conn })
     }
 
-    pub fn replace_all(&mut self, notes: &[ParsedNote], views: &MaterializedViews) -> Result<()> {
+    pub fn replace_semantic_all(
+        &mut self,
+        notes: &[ParsedNote],
+        views: &MaterializedViews,
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute_batch(
             r#"
@@ -153,6 +186,209 @@ impl SqliteStore {
 
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn replace_session_slots(&mut self, slots: &[(String, u32, String)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM session_seq", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO session_seq (scope, seq, session_id) VALUES (?1, ?2, ?3)",
+            )?;
+            for (scope, seq, sid) in slots {
+                stmt.execute(params![scope, *seq as i64, sid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_tree_node(&self, node: &TreeNode) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO tree_nodes (scope, level, start_seq, span, summary, char_len, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(scope, level, start_seq) DO UPDATE SET
+                span = excluded.span,
+                summary = excluded.summary,
+                char_len = excluded.char_len,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                node.scope,
+                node.level as i64,
+                node.start_seq as i64,
+                node.span as i64,
+                node.summary,
+                node.char_len as i64,
+                node.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn existing_tree_keys(&self) -> Result<Vec<(String, u32, u32)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT scope, level, start_seq FROM tree_nodes")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? as u32,
+                r.get::<_, i64>(2)? as u32,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn list_session_slots(&self, scope: Option<&str>) -> Result<Vec<(String, u32, String)>> {
+        let mut out = Vec::new();
+        if let Some(sc) = scope {
+            let mut stmt = self.conn.prepare(
+                "SELECT scope, seq, session_id FROM session_seq WHERE scope = ?1 ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map(params![sc], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT scope, seq, session_id FROM session_seq ORDER BY scope, seq ASC")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u32,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_tree_node(&self, scope: &str, level: u32, start_seq: u32) -> Result<Option<TreeNode>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT scope, level, start_seq, span, summary, char_len, updated_at FROM tree_nodes WHERE scope = ?1 AND level = ?2 AND start_seq = ?3",
+        )?;
+        let mut rows = stmt.query(params![scope, level as i64, start_seq as i64])?;
+        if let Some(r) = rows.next()? {
+            Ok(Some(TreeNode {
+                scope: r.get(0)?,
+                level: r.get::<_, i64>(1)? as u32,
+                start_seq: r.get::<_, i64>(2)? as u32,
+                span: r.get::<_, i64>(3)? as u32,
+                summary: r.get(4)?,
+                char_len: r.get::<_, i64>(5)? as usize,
+                updated_at: r.get(6)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn list_tree_nodes_for_scope(&self, scope: &str) -> Result<Vec<TreeNode>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT scope, level, start_seq, span, summary, char_len, updated_at FROM tree_nodes WHERE scope = ?1 ORDER BY level DESC, start_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![scope], |r| {
+            Ok(TreeNode {
+                scope: r.get(0)?,
+                level: r.get::<_, i64>(1)? as u32,
+                start_seq: r.get::<_, i64>(2)? as u32,
+                span: r.get::<_, i64>(3)? as u32,
+                summary: r.get(4)?,
+                char_len: r.get::<_, i64>(5)? as usize,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn list_scopes(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT scope FROM session_seq ORDER BY scope ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn replace_pending_compactions(&mut self, pending: &[PendingCompaction]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM mv_pending_compactions", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO mv_pending_compactions (scope, kind, level, start_seq, span, session_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for p in pending {
+                stmt.execute(params![
+                    p.scope,
+                    p.kind,
+                    p.level as i64,
+                    p.start_seq as i64,
+                    p.span as i64,
+                    p.session_id
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_pending_compactions(&self, scope: Option<&str>) -> Result<Vec<PendingCompaction>> {
+        let mut out = Vec::new();
+        if let Some(sc) = scope {
+            let mut stmt = self.conn.prepare(
+                "SELECT scope, kind, level, start_seq, span, session_id FROM mv_pending_compactions WHERE scope = ?1 ORDER BY level ASC, start_seq ASC",
+            )?;
+            let rows = stmt.query_map(params![sc], |r| {
+                Ok(PendingCompaction {
+                    scope: r.get(0)?,
+                    kind: r.get(1)?,
+                    level: r.get::<_, i64>(2)? as u32,
+                    start_seq: r.get::<_, i64>(3)? as u32,
+                    span: r.get::<_, i64>(4)? as u32,
+                    session_id: r.get(5)?,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT scope, kind, level, start_seq, span, session_id FROM mv_pending_compactions ORDER BY scope ASC, level ASC, start_seq ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(PendingCompaction {
+                    scope: r.get(0)?,
+                    kind: r.get(1)?,
+                    level: r.get::<_, i64>(2)? as u32,
+                    start_seq: r.get::<_, i64>(3)? as u32,
+                    span: r.get::<_, i64>(4)? as u32,
+                    session_id: r.get(5)?,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn lessons_for_session(&self, session_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT lesson_id FROM note_sources WHERE session_id = ?1 ORDER BY lesson_id")?;
+        let rows = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn active_lesson_set(&self) -> Result<HashSet<String>> {
@@ -229,6 +465,18 @@ impl SqliteStore {
         let mut rows = stmt.query(params![id])?;
         if let Some(r) = rows.next()? {
             Ok(Some((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn get_note_body(&self, id: &str) -> Result<Option<(String, String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT title, rel_path, body FROM notes WHERE id = ?1")?;
+        let mut rows = stmt.query(params![id])?;
+        if let Some(r) = rows.next()? {
+            Ok(Some((r.get(0)?, r.get(1)?, r.get(2)?)))
         } else {
             Ok(None)
         }

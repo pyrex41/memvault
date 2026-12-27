@@ -25,6 +25,35 @@ struct ViewParams {
 }
 
 #[derive(Deserialize)]
+struct TimelineParams {
+    scope: Option<String>,
+    recent_leaves: Option<u32>,
+    max_chars: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ZoomParams {
+    scope: Option<String>,
+    start_seq: u32,
+    span: u32,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct PendingParams {
+    scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PutNodeReq {
+    scope: String,
+    level: u32,
+    start_seq: u32,
+    summary: String,
+}
+
+#[derive(Deserialize)]
 struct RecordLessonReq {
     id: String,
     title: String,
@@ -45,6 +74,7 @@ struct ArchiveSessionReq {
     id: String,
     title: String,
     project: Option<String>,
+    summary: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
     body: String,
@@ -60,6 +90,10 @@ pub async fn serve(engine: VaultEngine, bind: &str) -> Result<()> {
         .route("/views/:kind", get(handle_view))
         .route("/lessons", post(handle_record_lesson))
         .route("/sessions", post(handle_archive_session))
+        .route("/timeline", get(handle_timeline))
+        .route("/zoom", get(handle_zoom))
+        .route("/tree-nodes", post(handle_put_node))
+        .route("/pending-compactions", get(handle_pending))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -145,8 +179,57 @@ async fn handle_archive_session(
             &req.title,
             req.project.as_deref(),
             &req.tags,
+            req.summary.as_deref(),
             &req.body,
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({ "saved": path.display().to_string() })))
+}
+
+async fn handle_timeline(
+    State(engine): State<Arc<VaultEngine>>,
+    Query(p): Query<TimelineParams>,
+) -> Result<Json<Value>, StatusCode> {
+    let scope = p.scope.as_deref().unwrap_or("global");
+    let entries = engine
+        .timeline(scope, p.recent_leaves.unwrap_or(8), p.max_chars)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "scope": scope, "entries": entries })))
+}
+
+async fn handle_zoom(
+    State(engine): State<Arc<VaultEngine>>,
+    Query(p): Query<ZoomParams>,
+) -> Result<Json<Value>, StatusCode> {
+    let scope = p.scope.as_deref().unwrap_or("global");
+    let res = engine
+        .zoom(
+            scope,
+            p.start_seq,
+            p.span,
+            p.offset.unwrap_or(0),
+            p.limit.unwrap_or(16000),
+        )
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(Json(res))
+}
+
+async fn handle_put_node(
+    State(engine): State<Arc<VaultEngine>>,
+    Json(req): Json<PutNodeReq>,
+) -> Result<Json<Value>, StatusCode> {
+    let node = engine
+        .put_tree_node(&req.scope, req.level, req.start_seq, &req.summary)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(Json(json!({ "node": node })))
+}
+
+async fn handle_pending(
+    State(engine): State<Arc<VaultEngine>>,
+    Query(p): Query<PendingParams>,
+) -> Result<Json<Value>, StatusCode> {
+    let pending = engine
+        .pending_compactions(p.scope.as_deref())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "pending": pending })))
 }

@@ -1,5 +1,5 @@
 {
-  description = "memvault: Obsidian + Tantivy + SQLite FTS5 + Datalog AI memory workbench";
+  description = "memvault: Obsidian + Tantivy + SQLite FTS5 + Datalog + Temporal Zoom Tree AI memory workbench";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -25,7 +25,7 @@
 
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "memvault";
-          version = "0.1.0";
+          version = "0.2.0";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
         };
