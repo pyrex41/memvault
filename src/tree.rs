@@ -2,8 +2,10 @@ use crate::model::{NoteTier, ParsedNote, TimelineEntry, TreeNode};
 use crate::store::SqliteStore;
 use anyhow::Result;
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
+use std::cmp::Ordering;
 
 /// Compute deterministic monotonic sequence slots for `global` and every `project:<name>` scope.
 pub fn compute_session_slots(notes: &[ParsedNote]) -> Vec<(String, u32, String)> {
@@ -269,4 +271,561 @@ pub fn make_tree_node(scope: &str, level: u32, start_seq: u32, summary: &str) ->
         char_len: summary.chars().count(),
         updated_at: Utc::now().to_rfc3339(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Monoidal summary tree (v0.3): TreeMeasure cached on tree_nodes + budget zoom
+// ---------------------------------------------------------------------------
+
+/// Associative measure over a span of the temporal tree. Combined bottom-up on
+/// `put_tree_node`, `rebuild`, and `retract_assumption`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeMeasure {
+    pub token_count: u32,
+    pub min_ts: i64,
+    pub max_ts: i64,
+    pub live_fact_count: u32,
+    pub tag_bloom: u64,
+}
+
+impl TreeMeasure {
+    pub fn combine(self, other: Self) -> Self {
+        let min_ts = match (self.min_ts, other.min_ts) {
+            (0, b) => b,
+            (a, 0) => a,
+            (a, b) => a.min(b),
+        };
+        Self {
+            token_count: self.token_count.saturating_add(other.token_count),
+            min_ts,
+            max_ts: self.max_ts.max(other.max_ts),
+            live_fact_count: self.live_fact_count.saturating_add(other.live_fact_count),
+            tag_bloom: self.tag_bloom | other.tag_bloom,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MeasuredNode {
+    pub node: TreeNode,
+    pub measure: TreeMeasure,
+}
+
+/// Estimate token count from characters (~4 chars/token, ceil, minimum 1 for non-empty text).
+pub fn tokens_from_chars(chars: usize) -> u32 {
+    if chars == 0 {
+        0
+    } else {
+        ((chars + 3) / 4) as u32
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3u64);
+    }
+    h
+}
+
+/// Add a token to a 64-bit Bloom filter using 3 double-hashed bit positions.
+pub fn bloom_add(bloom: &mut u64, token: &str) {
+    let token = token.trim().to_lowercase();
+    if token.is_empty() {
+        return;
+    }
+    let h1 = fnv1a64(token.as_bytes());
+    let h2 = fnv1a64(format!("memvault:{token}").as_bytes()) | 1;
+    for i in 0..3u64 {
+        let bit = h1.wrapping_add(i.wrapping_mul(h2)) % 64;
+        *bloom |= 1u64 << bit;
+    }
+}
+
+pub fn bloom_for_terms<I, S>(terms: I) -> u64
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut bloom = 0u64;
+    for t in terms {
+        bloom_add(&mut bloom, t.as_ref());
+    }
+    bloom
+}
+
+pub fn query_bloom(query: &str) -> u64 {
+    let mut bloom = 0u64;
+    let full = query.trim();
+    if !full.is_empty() {
+        bloom_add(&mut bloom, full);
+    }
+    for word in full.split(|c: char| !c.is_alphanumeric()) {
+        if word.len() >= 2 {
+            bloom_add(&mut bloom, word);
+        }
+    }
+    bloom
+}
+
+/// Recompute cached `TreeMeasure` columns bottom-up for every scope after any
+/// change to notes, tree nodes, or ATMS liveness.
+pub fn recompute_tree_measures(store: &mut SqliteStore) -> Result<()> {
+    let scopes = store.list_scopes()?;
+    for scope in scopes {
+        let slots = store.list_session_slots(Some(&scope))?;
+        if slots.is_empty() {
+            continue;
+        }
+        let total = slots.len() as u32;
+        let mut leaves: HashMap<u32, TreeMeasure> = HashMap::new();
+        for (_, seq, sid) in &slots {
+            leaves.insert(*seq, store.session_measure(sid)?);
+        }
+
+        let mut node_map: HashMap<(u32, u32), TreeNode> = HashMap::new();
+        for n in store.list_tree_nodes_for_scope(&scope)? {
+            node_map.insert((n.level, n.start_seq), n);
+        }
+
+        let mut max_level = 0u32;
+        for (lvl, _) in node_map.keys() {
+            if *lvl > max_level {
+                max_level = *lvl;
+            }
+        }
+
+        // Bottom-up combine: each level's measure is the monoid sum of its two
+        // immediate children (falling back to leaf measures when a child is absent).
+        let mut measures: HashMap<(u32, u32), TreeMeasure> = HashMap::new();
+        for lvl in 0..=max_level {
+            let span = 1u32 << lvl;
+            for start in (0..total).step_by(span as usize) {
+                if start % span != 0 || start + span > total {
+                    continue;
+                }
+                let measure = if lvl == 0 {
+                    let mut m = leaves.get(&start).copied().unwrap_or_default();
+                    if let Some(n) = node_map.get(&(0, start)) {
+                        m.token_count = tokens_from_chars(n.summary.chars().count());
+                    }
+                    m
+                } else {
+                    let child_span = span / 2;
+                    let left = measures
+                        .get(&(lvl - 1, start))
+                        .copied()
+                        .or_else(|| span_leaf_measure(&leaves, start, child_span))
+                        .unwrap_or_default();
+                    let right = measures
+                        .get(&(lvl - 1, start + child_span))
+                        .copied()
+                        .or_else(|| span_leaf_measure(&leaves, start + child_span, child_span))
+                        .unwrap_or_default();
+                    let mut m = left.combine(right);
+                    if let Some(n) = node_map.get(&(lvl, start)) {
+                        // Emission cost of this node's summary, not the sum of its children.
+                        m.token_count = tokens_from_chars(n.summary.chars().count());
+                    }
+                    m
+                };
+                if node_map.contains_key(&(lvl, start)) {
+                    store.update_tree_measure(&scope, lvl, start, &measure)?;
+                }
+                measures.insert((lvl, start), measure);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn span_leaf_measure(leaves: &HashMap<u32, TreeMeasure>, start: u32, span: u32) -> Option<TreeMeasure> {
+    let mut acc = TreeMeasure::default();
+    let mut found = false;
+    for seq in start..start.saturating_add(span) {
+        if let Some(m) = leaves.get(&seq) {
+            acc = acc.combine(*m);
+            found = true;
+        }
+    }
+    if found { Some(acc) } else { None }
+}
+
+#[derive(Debug, Clone)]
+struct FrontierNode {
+    level: u32,
+    start_seq: u32,
+    span: u32,
+    session_id: Option<String>,
+    text: String,
+    measure: TreeMeasure,
+    kind: &'static str,
+    relevance: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScoredNode {
+    score: i64,
+    key: (u32, u32),
+    token_count: u32,
+}
+
+impl PartialEq for ScoredNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.score == other.score && self.key == other.key
+    }
+}
+impl Eq for ScoredNode {}
+impl PartialOrd for ScoredNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ScoredNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .cmp(&other.score)
+            .then_with(|| self.start_seq_cmp(other))
+    }
+}
+
+impl ScoredNode {
+    fn start_seq_cmp(&self, other: &Self) -> Ordering {
+        // Older nodes first on tie so expansion is deterministic.
+        other.key.1.cmp(&self.key.1).then_with(|| other.key.0.cmp(&self.key.0))
+    }
+}
+
+fn score_node(m: &TreeMeasure, start_seq: u32, q_bloom: u64) -> i64 {
+    let overlap = (m.tag_bloom & q_bloom).count_ones() as i64;
+    1000 * overlap
+        + 10 * (start_seq as i64).min(1000)
+        + (m.live_fact_count as i64).min(50)
+}
+
+/// Deterministic monoidal frontier expansion under a hard token budget.
+/// Starts from the coarsest aligned cover, then repeatedly expands the most
+/// relevant node whose children fit in the remaining budget.
+pub fn zoom_budget(
+    store: &SqliteStore,
+    scope: &str,
+    query: &str,
+    max_tokens: u32,
+) -> Result<Value> {
+    if max_tokens == 0 {
+        anyhow::bail!("max_tokens must be > 0");
+    }
+    let slots = store.list_session_slots(Some(scope))?;
+    if slots.is_empty() {
+        return Ok(json!({
+            "scope": scope,
+            "query": query,
+            "max_tokens": max_tokens,
+            "tokens_used": 0,
+            "expansions": 0,
+            "query_bloom": format!("{:016x}", query_bloom(query)),
+            "frontier": []
+        }));
+    }
+    let total = slots.len() as u32;
+    let slot_map: HashMap<u32, String> = slots.into_iter().map(|(_, seq, sid)| (seq, sid)).collect();
+    let q_bloom = query_bloom(query);
+
+    let mut cover_index: HashMap<(u32, u32), FrontierNode> = HashMap::new();
+    for measured in store.load_measured_nodes(scope)? {
+        let m = measured.measure;
+        let relevance = score_node(&m, measured.node.start_seq, q_bloom);
+        cover_index.insert(
+            (measured.node.level, measured.node.start_seq),
+            FrontierNode {
+                level: measured.node.level,
+                start_seq: measured.node.start_seq,
+                span: measured.node.span,
+                session_id: slot_map.get(&measured.node.start_seq).cloned(),
+                text: measured.node.summary,
+                measure: m,
+                kind: "summary",
+                relevance,
+            },
+        );
+    }
+    // Synthetic level-0 leaves for uncompacted sessions.
+    for (seq, sid) in &slot_map {
+        if !cover_index.contains_key(&(0, *seq)) {
+            let m = store.session_measure(sid)?;
+            let text = match store.get_note_meta(sid)? {
+                Some((_, title, _, _)) => format!("[uncompacted] {sid}: {title}"),
+                None => format!("[uncompacted] {sid}"),
+            };
+            let mut m = m;
+            m.token_count = tokens_from_chars(text.chars().count());
+            let relevance = score_node(&m, *seq, q_bloom);
+            cover_index.insert(
+                (0, *seq),
+                FrontierNode {
+                    level: 0,
+                    start_seq: *seq,
+                    span: 1,
+                    session_id: Some(sid.clone()),
+                    text,
+                    measure: m,
+                    kind: "uncompacted",
+                    relevance,
+                },
+            );
+        }
+    }
+
+    let initial = cover_range(0, total, &cover_index);
+    let mut used_tokens: i64 = initial.iter().map(|n| n.measure.token_count as i64).sum();
+    if used_tokens > max_tokens as i64 {
+        anyhow::bail!(
+            "coarsest frontier for scope={scope} needs {used_tokens} tokens > max_tokens={max_tokens}; write merged summaries with put_tree_node or raise the budget"
+        );
+    }
+
+    let mut frontier: HashMap<(u32, u32), FrontierNode> = initial
+        .into_iter()
+        .map(|n| ((n.level, n.start_seq), n))
+        .collect();
+    let mut heap: BinaryHeap<ScoredNode> = frontier
+        .values()
+        .map(|n| ScoredNode {
+            score: n.relevance,
+            key: (n.level, n.start_seq),
+            token_count: n.measure.token_count,
+        })
+        .collect();
+
+    let mut expansions = 0usize;
+    while let Some(top) = heap.pop() {
+        if expansions >= 10_000 {
+            break;
+        }
+        let Some(current) = frontier.get(&top.key).cloned() else { continue };
+        if current.measure.token_count != top.token_count || current.kind == "transcript" {
+            continue;
+        }
+        let slack = max_tokens as i64 - used_tokens;
+        if current.level > 0 {
+            let mid = current.start_seq + current.span / 2;
+            let mut children = cover_range(current.start_seq, mid, &cover_index);
+            children.extend(cover_range(mid, current.start_seq + current.span, &cover_index));
+            if children.len() <= 1 {
+                continue;
+            }
+            let child_tokens: i64 = children.iter().map(|c| c.measure.token_count as i64).sum();
+            let delta = child_tokens - current.measure.token_count as i64;
+            if delta > slack {
+                continue;
+            }
+            frontier.remove(&top.key);
+            for child in children {
+                let key = (child.level, child.start_seq);
+                heap.push(ScoredNode {
+                    score: child.relevance,
+                    key,
+                    token_count: child.measure.token_count,
+                });
+                used_tokens += child.measure.token_count as i64;
+                frontier.insert(key, child);
+            }
+            used_tokens -= current.measure.token_count as i64;
+            expansions += 1;
+        } else if let Some(ref sid) = current.session_id {
+            let Some((_, _, body)) = store.get_note_body(sid)? else { continue };
+            let full_tokens = tokens_from_chars(body.chars().count()) as i64;
+            let delta = full_tokens - current.measure.token_count as i64;
+            if delta <= slack {
+                if let Some(node) = frontier.get_mut(&top.key) {
+                    node.text = body;
+                    node.measure.token_count = full_tokens as u32;
+                    node.kind = "transcript";
+                }
+                used_tokens += delta;
+                expansions += 1;
+            }
+        }
+    }
+
+    let mut out: Vec<FrontierNode> = frontier.into_values().collect();
+    out.sort_by_key(|n| (n.start_seq, n.level));
+    let entries: Vec<Value> = out
+        .into_iter()
+        .map(|n| {
+            let (level, start_seq, span, session_id, text, relevance, kind, measure) = (
+                n.level,
+                n.start_seq,
+                n.span,
+                n.session_id,
+                n.text,
+                n.relevance,
+                n.kind,
+                n.measure,
+            );
+            json!({
+                "kind": kind,
+                "level": level,
+                "start_seq": start_seq,
+                "span": span,
+                "session_id": session_id,
+                "token_count": measure.token_count,
+                "live_fact_count": measure.live_fact_count,
+                "min_ts": measure.min_ts,
+                "max_ts": measure.max_ts,
+                "tag_bloom": format!("{:016x}", measure.tag_bloom),
+                "relevance": relevance,
+                "text": text
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "scope": scope,
+        "query": query,
+        "max_tokens": max_tokens,
+        "tokens_used": used_tokens as u32,
+        "expansions": expansions,
+        "query_bloom": format!("{:016x}", q_bloom),
+        "frontier": entries
+    }))
+}
+
+/// Cover `[start, end)` with the coarsest available aligned nodes from `index`.
+fn cover_range(start: u32, end: u32, index: &HashMap<(u32, u32), FrontierNode>) -> Vec<FrontierNode> {
+    if start >= end {
+        return Vec::new();
+    }
+    let span = end - start;
+    let alignment = if start == 0 {
+        largest_pow2_le(span)
+    } else {
+        start & start.wrapping_neg()
+    };
+    let max_span = largest_pow2_le(span.min(alignment.max(1)));
+    let max_level = max_span.trailing_zeros();
+
+    for lvl in (0..=max_level).rev() {
+        if let Some(n) = index.get(&(lvl, start)) {
+            return vec![n.clone()];
+        }
+    }
+    let mid = if max_span > 1 {
+        (start + max_span / 2).min(end)
+    } else {
+        (start + 1).min(end)
+    };
+    let mut out = cover_range(start, mid, index);
+    out.extend(cover_range(mid, end, index));
+    out
+}
+
+fn largest_pow2_le(x: u32) -> u32 {
+    if x <= 1 {
+        1
+    } else if x.is_power_of_two() {
+        x
+    } else {
+        x.next_power_of_two() / 2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datalog::evaluate_views;
+    use crate::model::{NoteTier, ParsedNote};
+    use std::path::{Path, PathBuf};
+
+    fn sample_note(id: &str, tier: NoteTier, title: &str, tags: &[&str], body: &str) -> ParsedNote {
+        ParsedNote {
+            id: id.into(),
+            tier,
+            title: title.into(),
+            project: Some("demo".into()),
+            summary: None,
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            sources: vec![],
+            supersedes: vec![],
+            contradicts: vec![],
+            assumptions: vec![],
+            scope: Some("demo".into()),
+            statement: None,
+            tier_raw: None,
+            wikilinks: vec![],
+            updated_at: "2026-12-25T10:00:00Z".into(),
+            rel_path: format!("raw/sessions/{id}.md"),
+            abs_path: PathBuf::from(format!("raw/sessions/{id}.md")),
+            body: body.into(),
+        }
+    }
+
+    #[test]
+    fn tree_measure_combine_is_associative() {
+        let a = TreeMeasure {
+            token_count: 10,
+            min_ts: 100,
+            max_ts: 150,
+            live_fact_count: 1,
+            tag_bloom: 0b0011,
+        };
+        let b = TreeMeasure {
+            token_count: 20,
+            min_ts: 80,
+            max_ts: 200,
+            live_fact_count: 2,
+            tag_bloom: 0b0110,
+        };
+        let c = TreeMeasure {
+            token_count: 5,
+            min_ts: 0,
+            max_ts: 120,
+            live_fact_count: 3,
+            tag_bloom: 0b1000,
+        };
+        assert_eq!(a.combine(b).combine(c), a.combine(b.combine(c)));
+        let all = a.combine(b).combine(c);
+        assert_eq!(all.token_count, 35);
+        assert_eq!(all.min_ts, 80);
+        assert_eq!(all.max_ts, 200);
+        assert_eq!(all.live_fact_count, 6);
+        assert_eq!(all.tag_bloom, 0b1111);
+    }
+
+    #[test]
+    fn zoom_budget_expands_branch_nodes_within_budget() {
+        let mut store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        let notes = vec![
+            sample_note("s0", NoteTier::Session, "Alpha sqlite", &["sqlite"], "short sqlite body"),
+            sample_note("s1", NoteTier::Session, "Beta tantivy", &["tantivy"], "short tantivy body"),
+        ];
+        let views = evaluate_views(&notes);
+        store.replace_semantic_all(&notes, &views).unwrap();
+        store
+            .replace_session_slots(&[
+                ("demo".into(), 0, "s0".into()),
+                ("demo".into(), 1, "s1".into()),
+            ])
+            .unwrap();
+        store.refresh_atms().unwrap();
+
+        let l0_a = make_tree_node("demo", 0, 0, "summary zero sqlite").unwrap();
+        let l0_b = make_tree_node("demo", 0, 1, "summary one tantivy").unwrap();
+        let l1 = make_tree_node("demo", 1, 0, "root").unwrap();
+        store.upsert_tree_node(&l0_a).unwrap();
+        store.upsert_tree_node(&l0_b).unwrap();
+        store.upsert_tree_node(&l1).unwrap();
+        recompute_tree_measures(&mut store).unwrap();
+
+        let res = zoom_budget(&store, "demo", "sqlite", 200).unwrap();
+        let expansions = res["expansions"].as_u64().unwrap();
+        assert!(expansions >= 1, "expected root branch node to expand: {res}");
+        let tokens_used = res["tokens_used"].as_u64().unwrap();
+        assert!(tokens_used <= 200);
+        let frontier = res["frontier"].as_array().unwrap();
+        assert_eq!(frontier.len(), 2);
+        assert_eq!(frontier[0]["start_seq"], 0);
+        assert_eq!(frontier[1]["start_seq"], 1);
+    }
 }

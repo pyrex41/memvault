@@ -42,6 +42,10 @@ pub struct Frontmatter {
     pub supersedes: Vec<String>,
     #[serde(default)]
     pub contradicts: Vec<String>,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    pub scope: Option<String>,
+    pub statement: Option<String>,
     pub updated_at: Option<String>,
 }
 
@@ -56,6 +60,10 @@ pub struct ParsedNote {
     pub sources: Vec<String>,
     pub supersedes: Vec<String>,
     pub contradicts: Vec<String>,
+    pub assumptions: Vec<String>,
+    pub scope: Option<String>,
+    pub statement: Option<String>,
+    pub tier_raw: Option<String>,
     pub wikilinks: Vec<String>,
     pub updated_at: String,
     pub rel_path: String,
@@ -89,7 +97,10 @@ pub struct SearchHit {
     pub project: Option<String>,
     pub rel_path: String,
     pub score: f32,
+    pub lexical_score: f32,
+    pub activation: f32,
     pub active: bool,
+    pub live: bool,
     pub sources: Vec<String>,
     pub snippet: String,
 }
@@ -134,4 +145,6 @@ pub struct RebuildStats {
     pub ungrounded_lessons: usize,
     pub conflict_pairs: usize,
     pub pending_compactions: usize,
+    pub live_facts: usize,
+    pub atms_conflicts: usize,
 }

@@ -120,6 +120,7 @@ fn handle_method(engine: &VaultEngine, method: &str, params: &Value) -> Result<V
                             "sources": { "type": "array", "items": { "type": "string" } },
                             "supersedes": { "type": "array", "items": { "type": "string" } },
                             "contradicts": { "type": "array", "items": { "type": "string" } },
+                            "assumptions": { "type": "array", "items": { "type": "string" }, "description": "Assumption IDs this lesson depends on (ATMS justifications)" },
                             "body": { "type": "string" }
                         },
                         "required": ["id", "title", "body"]
@@ -147,7 +148,7 @@ fn handle_method(engine: &VaultEngine, method: &str, params: &Value) -> Result<V
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "kind": { "type": "string", "enum": ["active", "superseded", "ungrounded", "conflicts", "project"] },
+                            "kind": { "type": "string", "enum": ["active", "superseded", "ungrounded", "conflicts", "project", "assumptions", "live"] },
                             "project": { "type": "string" }
                         },
                         "required": ["kind"]
@@ -202,6 +203,53 @@ fn handle_method(engine: &VaultEngine, method: &str, params: &Value) -> Result<V
                         "properties": {
                             "scope": { "type": "string" }
                         }
+                    }
+                },
+                {
+                    "name": "zoom_budget",
+                    "description": "Deterministic monoidal budget zoom: fit the best context for a scope ('global' or 'project:<name>') into max_tokens, expanding the most relevant nodes first and returning a chronological frontier.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "scope": { "type": "string", "default": "global" },
+                            "query": { "type": "string", "description": "Terms used to score the tag/path Bloom filters" },
+                            "max_tokens": { "type": "integer", "default": 2000 }
+                        },
+                        "required": ["max_tokens"]
+                    }
+                },
+                {
+                    "name": "retract_assumption",
+                    "description": "Flip an ATMS assumption to retracted, cascade staleness through justifications and kill edges, and return the newly invalidated facts (Markdown is preserved).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "assumption_id": { "type": "string" },
+                            "reason": { "type": "string" }
+                        },
+                        "required": ["assumption_id"]
+                    }
+                },
+                {
+                    "name": "explain_fact",
+                    "description": "Explain why a fact is live, killed, or unsupported: ATMS justification chain (assumptions + source_turn_ids), supersedes edges, and contradictions.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "fact_id": { "type": "string" }
+                        },
+                        "required": ["fact_id"]
+                    }
+                },
+                {
+                    "name": "record_access",
+                    "description": "Append accessed note/fact IDs to the ACT-R access log so frequently recalled items get a base-level activation boost in hybrid search.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "item_ids": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["item_ids"]
                     }
                 },
                 {
@@ -306,6 +354,7 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value
                 &str_vec(&args, "sources"),
                 &str_vec(&args, "supersedes"),
                 &str_vec(&args, "contradicts"),
+                &str_vec(&args, "assumptions"),
                 body,
             )?;
             Ok(json!({ "saved": path.display().to_string() }))
@@ -359,6 +408,32 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value
             let scope = args.get("scope").and_then(|v| v.as_str());
             let pending = engine.pending_compactions(scope)?;
             Ok(json!({ "pending": pending }))
+        }
+        "zoom_budget" => {
+            let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("global");
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let max_tokens = args.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(2000) as u32;
+            engine.zoom_to_budget(scope, query, max_tokens)
+        }
+        "retract_assumption" => {
+            let id = args.get("assumption_id").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() {
+                anyhow::bail!("retract_assumption requires assumption_id");
+            }
+            let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("retracted via MCP");
+            engine.retract_assumption(id, reason)
+        }
+        "explain_fact" => {
+            let id = args.get("fact_id").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() {
+                anyhow::bail!("explain_fact requires fact_id");
+            }
+            engine.explain_fact(id)
+        }
+        "record_access" => {
+            let ids = str_vec(args, "item_ids");
+            let n = engine.record_access(&ids)?;
+            Ok(json!({ "recorded": n }))
         }
         "leave_feedback" => {
             let message = args.get("message").and_then(|v| v.as_str()).unwrap_or("");

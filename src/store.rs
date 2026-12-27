@@ -1,7 +1,12 @@
+use crate::atms::{evaluate_atms, AtmsInput, AtmsViews};
 use crate::datalog::MaterializedViews;
+use crate::rank::Activation;
 use crate::model::{NoteTier, ParsedNote, PendingCompaction, SearchHit, TreeNode};
+use crate::tree::{bloom_add, tokens_from_chars, MeasuredNode, TreeMeasure};
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -107,8 +112,89 @@ impl SqliteStore {
                 session_id TEXT,
                 PRIMARY KEY (scope, level, start_seq)
             );
+
+            -- v0.3: Obsidian wikilink edges (for spreading activation)
+            CREATE TABLE IF NOT EXISTS note_links (
+                from_id TEXT NOT NULL,
+                to_id TEXT NOT NULL,
+                PRIMARY KEY (from_id, to_id)
+            );
+
+            -- v0.3: ATMS assumptions + justifications + reaching-definition kill edges
+            CREATE TABLE IF NOT EXISTS assumptions (
+                id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                statement TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('active', 'retracted')),
+                valid_from INTEGER NOT NULL,
+                valid_to INTEGER,
+                retract_reason TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS justifications (
+                fact_id TEXT NOT NULL,
+                assumption_id TEXT NOT NULL,
+                source_turn_id TEXT NOT NULL,
+                origin TEXT NOT NULL DEFAULT 'markdown',
+                PRIMARY KEY (fact_id, assumption_id, source_turn_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS fact_supersedes (
+                new_fact_id TEXT NOT NULL,
+                old_fact_id TEXT NOT NULL,
+                recorded_at INTEGER NOT NULL,
+                origin TEXT NOT NULL DEFAULT 'markdown',
+                PRIMARY KEY (new_fact_id, old_fact_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS nogoods (
+                fact_a TEXT NOT NULL,
+                fact_b TEXT NOT NULL,
+                origin TEXT NOT NULL DEFAULT 'markdown',
+                PRIMARY KEY (fact_a, fact_b)
+            );
+
+            -- v0.3: ATMS materialized views
+            CREATE TABLE IF NOT EXISTS mv_live_facts (
+                fact_id TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                PRIMARY KEY (fact_id, scope)
+            );
+            CREATE TABLE IF NOT EXISTS mv_killed_facts (fact_id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS mv_unsupported_facts (fact_id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS mv_atms_conflicts (
+                scope TEXT NOT NULL,
+                fact_a TEXT NOT NULL,
+                fact_b TEXT NOT NULL,
+                PRIMARY KEY (scope, fact_a, fact_b)
+            );
+
+            -- v0.3: ACT-R access log (append-only, tiny)
+            CREATE TABLE IF NOT EXISTS access_log (
+                item_id TEXT NOT NULL,
+                accessed_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_access_item ON access_log(item_id, accessed_at DESC);
             "#,
         )?;
+
+        // Add monoid columns to pre-v0.3 databases.
+        let cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(tree_nodes)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (col, decl) in [
+            ("token_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("min_ts", "INTEGER NOT NULL DEFAULT 0"),
+            ("max_ts", "INTEGER NOT NULL DEFAULT 0"),
+            ("live_fact_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("tag_bloom", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !cols.iter().any(|c| c == col) {
+                conn.execute(&format!("ALTER TABLE tree_nodes ADD COLUMN {col} {decl}"), [])?;
+            }
+        }
         Ok(Self { conn })
     }
 
@@ -129,6 +215,10 @@ impl SqliteStore {
             DELETE FROM mv_project_context;
             DELETE FROM mv_ungrounded_lessons;
             DELETE FROM mv_conflict_pairs;
+            DELETE FROM note_links;
+            DELETE FROM justifications WHERE origin = 'markdown';
+            DELETE FROM fact_supersedes WHERE origin = 'markdown';
+            DELETE FROM nogoods WHERE origin = 'markdown';
             "#,
         )?;
 
@@ -139,8 +229,22 @@ impl SqliteStore {
             let mut ins_tag = tx.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag) VALUES (?1, ?2)")?;
             let mut ins_src = tx.prepare("INSERT OR IGNORE INTO note_sources (lesson_id, session_id) VALUES (?1, ?2)")?;
             let mut ins_fts = tx.prepare("INSERT INTO notes_fts (id, title, body, tags) VALUES (?1, ?2, ?3, ?4)")?;
+            let mut ins_link = tx.prepare("INSERT OR IGNORE INTO note_links (from_id, to_id) VALUES (?1, ?2)")?;
+            let mut ins_assumption = tx.prepare(
+                "INSERT OR IGNORE INTO assumptions (id, scope, statement, status, valid_from, valid_to, retract_reason) VALUES (?1, ?2, ?3, 'active', ?4, NULL, NULL)",
+            )?;
+            let mut ins_just = tx.prepare(
+                "INSERT OR IGNORE INTO justifications (fact_id, assumption_id, source_turn_id, origin) VALUES (?1, ?2, ?3, 'markdown')",
+            )?;
+            let mut ins_super = tx.prepare(
+                "INSERT OR IGNORE INTO fact_supersedes (new_fact_id, old_fact_id, recorded_at, origin) VALUES (?1, ?2, ?3, 'markdown')",
+            )?;
+            let mut ins_nogood = tx.prepare(
+                "INSERT OR IGNORE INTO nogoods (fact_a, fact_b, origin) VALUES (?1, ?2, 'markdown')",
+            )?;
 
             for n in notes {
+                let ts = parse_ts_seconds(&n.updated_at);
                 ins_note.execute(params![
                     n.id,
                     n.tier.as_str(),
@@ -156,8 +260,33 @@ impl SqliteStore {
                 for s in &n.sources {
                     ins_src.execute(params![n.id, s])?;
                 }
+                for l in &n.wikilinks {
+                    ins_link.execute(params![n.id, l])?;
+                }
                 let tags_joined = n.tags.join(" ");
                 ins_fts.execute(params![n.id, n.title, n.body, tags_joined])?;
+
+                let scope = n.scope.clone().or_else(|| n.project.clone()).unwrap_or_else(|| "global".into());
+                // Dedicated assumption notes (tier: assumption or _assumptions/*.md)
+                // declare world-state anchors; INSERT OR IGNORE preserves retractions.
+                if n.tier_raw.as_deref() == Some("assumption")
+                    || n.rel_path.replace('\\', "/").starts_with("_assumptions/")
+                {
+                    let statement = n.statement.clone().unwrap_or_else(|| n.title.clone());
+                    ins_assumption.execute(params![n.id, scope, statement, ts])?;
+                }
+                for a in &n.assumptions {
+                    ins_assumption.execute(params![a, scope.clone(), a.clone(), ts])?;
+                    let turn = n.sources.first().cloned().unwrap_or_else(|| n.id.clone());
+                    ins_just.execute(params![n.id, a, turn])?;
+                }
+                for old in &n.supersedes {
+                    ins_super.execute(params![n.id, old, ts])?;
+                }
+                for other in &n.contradicts {
+                    let (a, b) = if n.id < *other { (&n.id, other) } else { (other, &n.id) };
+                    ins_nogood.execute(params![a, b])?;
+                }
             }
         }
 
@@ -512,9 +641,11 @@ impl SqliteStore {
         tier_filter: Option<NoteTier>,
         project_filter: Option<&str>,
         include_superseded: bool,
+        activation: &Activation,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
         let active_set = self.active_lesson_set()?;
+        let live_set = self.live_fact_set()?;
         let project_set = match project_filter {
             Some(p) => Some(self.project_context_set(p)?),
             None => None,
@@ -522,7 +653,7 @@ impl SqliteStore {
         let sources_map = self.sources_map()?;
 
         let mut hits = Vec::new();
-        for (id, score, snippet) in candidates {
+        for (id, lexical_score, snippet) in candidates {
             let Some((tier, title, project, rel_path)) = self.get_note_meta(&id)? else {
                 continue;
             };
@@ -536,7 +667,12 @@ impl SqliteStore {
             } else {
                 true
             };
-            if tier == "lesson" && !include_superseded && !is_active {
+            let is_live = if tier == "lesson" {
+                live_set.contains(&id) && is_active
+            } else {
+                true
+            };
+            if tier == "lesson" && !include_superseded && !is_live {
                 continue;
             }
             if let Some(ref pset) = project_set {
@@ -544,6 +680,8 @@ impl SqliteStore {
                     continue;
                 }
             }
+            let boost = activation.boost(&id);
+            let score = lexical_score * (1.0 + boost as f32);
             hits.push(SearchHit {
                 id: id.clone(),
                 tier,
@@ -551,19 +689,49 @@ impl SqliteStore {
                 project,
                 rel_path,
                 score,
+                lexical_score,
+                activation: boost as f32,
                 active: is_active,
+                live: is_live,
                 sources: sources_map.get(&id).cloned().unwrap_or_default(),
                 snippet,
             });
-            if hits.len() >= limit {
-                break;
-            }
         }
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        hits.truncate(limit);
         Ok(hits)
     }
 
     pub fn list_view(&self, kind: &str, project: Option<&str>) -> Result<Vec<serde_json::Value>> {
         match kind {
+            "assumptions" => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, scope, statement, status, valid_from, valid_to, retract_reason FROM assumptions ORDER BY status, id",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?,
+                        "scope": r.get::<_, String>(1)?,
+                        "statement": r.get::<_, String>(2)?,
+                        "status": r.get::<_, String>(3)?,
+                        "valid_from": r.get::<_, i64>(4)?,
+                        "valid_to": r.get::<_, Option<i64>>(5)?,
+                        "retract_reason": r.get::<_, Option<String>>(6)?,
+                    }))
+                })?;
+                return Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+            }
+            "live" => {
+                let rows = self.query_strings("SELECT fact_id FROM mv_live_facts ORDER BY fact_id")?;
+                return Ok(rows
+                    .into_iter()
+                    .map(|id| serde_json::json!({ "id": id }))
+                    .collect());
+            }
             "active" => {
                 let mut stmt = self.conn.prepare(
                     r#"
@@ -655,7 +823,483 @@ impl SqliteStore {
                 })?;
                 Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
             }
-            _ => anyhow::bail!("unknown view kind: {kind} (expected active|superseded|ungrounded|conflicts|project)"),
+            _ => anyhow::bail!("unknown view kind: {kind} (expected active|superseded|ungrounded|conflicts|project|assumptions|live)"),
         }
     }
+
+    // --- v0.3: ATMS / reaching definitions ---
+
+    pub fn load_atms_input(&self) -> Result<AtmsInput> {
+        let mut facts = Vec::new();
+        {
+            let mut stmt = self.conn.prepare("SELECT id, project, updated_at FROM notes")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    parse_ts_seconds(&r.get::<_, String>(2)?),
+                ))
+            })?;
+            for r in rows {
+                let (id, project, ts) = r?;
+                facts.push((id, project.unwrap_or_else(|| "global".into()), ts));
+            }
+        }
+        let active_assumptions = self.query_strings("SELECT id FROM assumptions WHERE status = 'active' ORDER BY id")?;
+        let justifications = {
+            let mut stmt = self.conn.prepare(
+                "SELECT fact_id, assumption_id, source_turn_id FROM justifications ORDER BY fact_id, assumption_id, source_turn_id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let supersedes = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT new_fact_id, old_fact_id FROM fact_supersedes ORDER BY new_fact_id, old_fact_id")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let nogoods = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT fact_a, fact_b FROM nogoods ORDER BY fact_a, fact_b")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(AtmsInput {
+            facts,
+            active_assumptions,
+            justifications,
+            supersedes,
+            nogoods,
+        })
+    }
+
+    pub fn refresh_atms(&mut self) -> Result<AtmsViews> {
+        let input = self.load_atms_input()?;
+        let views = evaluate_atms(&input);
+        self.replace_atms_views(&views)?;
+        Ok(views)
+    }
+
+    pub fn replace_atms_views(&mut self, views: &AtmsViews) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            r#"
+            DELETE FROM mv_live_facts;
+            DELETE FROM mv_killed_facts;
+            DELETE FROM mv_unsupported_facts;
+            DELETE FROM mv_atms_conflicts;
+            "#,
+        )?;
+        {
+            let mut s = tx.prepare("INSERT INTO mv_live_facts (fact_id, scope) VALUES (?1, ?2)")?;
+            for (f, scope) in &views.live_facts {
+                s.execute(params![f, scope])?;
+            }
+            let mut s = tx.prepare("INSERT INTO mv_killed_facts (fact_id) VALUES (?1)")?;
+            for f in &views.killed_facts {
+                s.execute(params![f])?;
+            }
+            let mut s = tx.prepare("INSERT INTO mv_unsupported_facts (fact_id) VALUES (?1)")?;
+            for f in &views.unsupported_facts {
+                s.execute(params![f])?;
+            }
+            let mut s = tx.prepare(
+                "INSERT INTO mv_atms_conflicts (scope, fact_a, fact_b) VALUES (?1, ?2, ?3)",
+            )?;
+            for (scope, a, b) in &views.conflicts {
+                s.execute(params![scope, a, b])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn live_fact_set(&self) -> Result<HashSet<String>> {
+        Ok(self.query_strings("SELECT fact_id FROM mv_live_facts")?.into_iter().collect())
+    }
+
+    pub fn justifications_map(&self) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT fact_id, assumption_id, source_turn_id FROM justifications ORDER BY fact_id, assumption_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn links_map(&self) -> Result<HashMap<String, Vec<String>>> {
+        let mut stmt = self.conn.prepare("SELECT from_id, to_id FROM note_links")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        for r in rows {
+            let (a, b) = r?;
+            map.entry(a).or_default().push(b);
+        }
+        Ok(map)
+    }
+
+    /// Flip an assumption to retracted. Returns `(previous_status, valid_to)` or
+    /// `None` when the assumption does not exist. Does not delete the Markdown.
+    pub fn retract_assumption(&mut self, id: &str, reason: &str) -> Result<Option<(String, i64)>> {
+        let now = Utc::now().timestamp();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT status, valid_to FROM assumptions WHERE id = ?1")?;
+        let mut rows = stmt.query(params![id])?;
+        let Some(r) = rows.next()? else { return Ok(None) };
+        let prev_status: String = r.get(0)?;
+        let prev_valid_to: Option<i64> = r.get(1)?;
+        if prev_status == "retracted" {
+            return Ok(Some((prev_status, prev_valid_to.unwrap_or(now))));
+        }
+        self.conn.execute(
+            "UPDATE assumptions SET status = 'retracted', valid_to = ?2, retract_reason = ?3 WHERE id = ?1",
+            params![id, now, reason],
+        )?;
+        Ok(Some(("active".into(), now)))
+    }
+
+    pub fn explain_fact(&self, fact_id: &str) -> Result<Value> {
+        let note = self.get_note_meta(fact_id)?;
+        let live = self.live_fact_set()?.contains(fact_id);
+        let killed: HashSet<String> = self
+            .query_strings("SELECT fact_id FROM mv_killed_facts")?
+            .into_iter()
+            .collect();
+        let unsupported: HashSet<String> = self
+            .query_strings("SELECT fact_id FROM mv_unsupported_facts")?
+            .into_iter()
+            .collect();
+        let killed = killed.contains(fact_id);
+        let unsupported = unsupported.contains(fact_id);
+
+        let mut assumptions = Vec::new();
+        let mut source_turns = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                r#"
+                SELECT j.assumption_id, j.source_turn_id, a.scope, a.statement, a.status,
+                       a.valid_from, a.valid_to, a.retract_reason
+                FROM justifications j
+                LEFT JOIN assumptions a ON a.id = j.assumption_id
+                WHERE j.fact_id = ?1
+                ORDER BY j.assumption_id, j.source_turn_id
+                "#,
+            )?;
+            let rows = stmt.query_map(params![fact_id], |r| {
+                Ok(serde_json::json!({
+                    "assumption_id": r.get::<_, String>(0)?,
+                    "source_turn_id": r.get::<_, String>(1)?,
+                    "scope": r.get::<_, Option<String>>(2)?,
+                    "statement": r.get::<_, Option<String>>(3)?,
+                    "status": r.get::<_, Option<String>>(4)?,
+                    "valid_from": r.get::<_, Option<i64>>(5)?,
+                    "valid_to": r.get::<_, Option<i64>>(6)?,
+                    "retract_reason": r.get::<_, Option<String>>(7)?,
+                }))
+            })?;
+            for r in rows {
+                let row = r?;
+                if let Some(turn) = row.get("source_turn_id").and_then(|v| v.as_str()) {
+                    source_turns.push(turn.to_string());
+                }
+                assumptions.push(row);
+            }
+        }
+        source_turns.sort();
+        source_turns.dedup();
+
+        let kills: Vec<String> = self.query_strings_with(
+            "SELECT old_fact_id FROM fact_supersedes WHERE new_fact_id = ?1 ORDER BY old_fact_id",
+            fact_id,
+        )?;
+        let killed_by: Vec<String> = self.query_strings_with(
+            "SELECT new_fact_id FROM fact_supersedes WHERE old_fact_id = ?1 ORDER BY new_fact_id",
+            fact_id,
+        )?;
+        let nogoods: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT CASE WHEN fact_a = ?1 THEN fact_b ELSE fact_a END FROM nogoods WHERE fact_a = ?1 OR fact_b = ?1 ORDER BY 1",
+            )?;
+            let rows = stmt.query_map(params![fact_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let conflicts: Vec<Value> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT scope, fact_a, fact_b FROM mv_atms_conflicts WHERE fact_a = ?1 OR fact_b = ?1 ORDER BY scope, fact_a, fact_b",
+            )?;
+            let rows = stmt.query_map(params![fact_id], |r| {
+                Ok(serde_json::json!({
+                    "scope": r.get::<_, String>(0)?,
+                    "fact_a": r.get::<_, String>(1)?,
+                    "fact_b": r.get::<_, String>(2)?,
+                }))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        Ok(serde_json::json!({
+            "fact_id": fact_id,
+            "note": note.map(|(tier, title, project, rel_path)| serde_json::json!({
+                "tier": tier, "title": title, "project": project, "rel_path": rel_path
+            })),
+            "live": live,
+            "killed": killed,
+            "unsupported": unsupported,
+            "assumptions": assumptions,
+            "source_turn_ids": source_turns,
+            "supersedes": kills,
+            "killed_by": killed_by,
+            "nogoods": nogoods,
+            "conflicts": conflicts,
+        }))
+    }
+
+    // --- v0.3: monoidal tree measure ---
+
+    pub fn update_tree_measure(
+        &self,
+        scope: &str,
+        level: u32,
+        start_seq: u32,
+        m: &TreeMeasure,
+    ) -> Result<()> {
+        self.conn.execute(
+            r#"
+            UPDATE tree_nodes
+            SET token_count = ?4, min_ts = ?5, max_ts = ?6, live_fact_count = ?7, tag_bloom = ?8
+            WHERE scope = ?1 AND level = ?2 AND start_seq = ?3
+            "#,
+            params![
+                scope,
+                level as i64,
+                start_seq as i64,
+                m.token_count as i64,
+                m.min_ts,
+                m.max_ts,
+                m.live_fact_count as i64,
+                m.tag_bloom as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_measured_nodes(&self, scope: &str) -> Result<Vec<MeasuredNode>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT scope, level, start_seq, span, summary, char_len, updated_at,
+                   token_count, min_ts, max_ts, live_fact_count, tag_bloom
+            FROM tree_nodes WHERE scope = ?1 ORDER BY level DESC, start_seq ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![scope], |r| {
+            Ok(MeasuredNode {
+                node: TreeNode {
+                    scope: r.get(0)?,
+                    level: r.get::<_, i64>(1)? as u32,
+                    start_seq: r.get::<_, i64>(2)? as u32,
+                    span: r.get::<_, i64>(3)? as u32,
+                    summary: r.get(4)?,
+                    char_len: r.get::<_, i64>(5)? as usize,
+                    updated_at: r.get(6)?,
+                },
+                measure: TreeMeasure {
+                    token_count: r.get::<_, i64>(7)? as u32,
+                    min_ts: r.get::<_, i64>(8)?,
+                    max_ts: r.get::<_, i64>(9)?,
+                    live_fact_count: r.get::<_, i64>(10)? as u32,
+                    tag_bloom: r.get::<_, i64>(11)? as u64,
+                },
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Monoid measure of one session leaf: timestamp range, tag/path Bloom, and
+    /// live ATMS facts whose justification or source lineage touches this turn.
+    pub fn session_measure(&self, session_id: &str) -> Result<TreeMeasure> {
+        let mut m = TreeMeasure::default();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT updated_at, rel_path FROM notes WHERE id = ?1")?;
+        let mut rows = stmt.query(params![session_id])?;
+        if let Some(r) = rows.next()? {
+            let ts = parse_ts_seconds(&r.get::<_, String>(0)?);
+            m.min_ts = ts;
+            m.max_ts = ts;
+            bloom_add(&mut m.tag_bloom, &r.get::<_, String>(1)?);
+        }
+        drop(rows);
+        drop(stmt);
+
+        for tag in self.query_strings_with(
+            "SELECT tag FROM note_tags WHERE note_id = ?1 ORDER BY tag",
+            session_id,
+        )? {
+            bloom_add(&mut m.tag_bloom, &tag);
+        }
+        let live = self.live_fact_set()?;
+        let mut facts = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT fact_id FROM justifications WHERE source_turn_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                let f = r?;
+                if live.contains(&f) {
+                    facts.insert(f);
+                }
+            }
+        }
+        for lesson in self.lessons_for_session(session_id)? {
+            if live.contains(&lesson) {
+                facts.insert(lesson.clone());
+                for tag in self.query_strings_with(
+                    "SELECT tag FROM note_tags WHERE note_id = ?1 ORDER BY tag",
+                    &lesson,
+                )? {
+                    bloom_add(&mut m.tag_bloom, &tag);
+                }
+                if let Some((_, _, _, rel_path)) = self.get_note_meta(&lesson)? {
+                    bloom_add(&mut m.tag_bloom, &rel_path);
+                }
+            }
+        }
+        m.live_fact_count = facts.len() as u32;
+        m.token_count = tokens_from_chars(0);
+        Ok(m)
+    }
+
+    // --- v0.3: ACT-R access log ---
+
+    pub fn record_access(&mut self, item_ids: &[String]) -> Result<usize> {
+        let now = Utc::now().timestamp();
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("INSERT INTO access_log (item_id, accessed_at) VALUES (?1, ?2)")?;
+            for id in item_ids {
+                if !id.trim().is_empty() {
+                    stmt.execute(params![id.trim(), now])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(item_ids.iter().filter(|s| !s.trim().is_empty()).count())
+    }
+
+    pub fn all_access_log(&self) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT item_id, accessed_at FROM access_log ORDER BY item_id, accessed_at ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn query_strings(&self, sql: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn query_strings_with(&self, sql: &str, arg: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![arg], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datalog::evaluate_views;
+    use std::path::PathBuf;
+
+    #[test]
+    fn session_measure_counts_live_derived_lessons() {
+        let mut store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        let session = ParsedNote {
+            id: "2026-12-25-sqlite-wal".into(),
+            tier: NoteTier::Session,
+            title: "SQLite WAL session".into(),
+            project: Some("memvault".into()),
+            summary: None,
+            tags: vec!["sqlite".into()],
+            sources: vec![],
+            supersedes: vec![],
+            contradicts: vec![],
+            assumptions: vec![],
+            scope: Some("memvault".into()),
+            statement: None,
+            tier_raw: None,
+            wikilinks: vec![],
+            updated_at: "2026-12-25T12:00:00Z".into(),
+            rel_path: "raw/sessions/2026-12-25-sqlite-wal.md".into(),
+            abs_path: PathBuf::from("raw/sessions/2026-12-25-sqlite-wal.md"),
+            body: "Configured WAL and busy_timeout".into(),
+        };
+        let old_lesson = ParsedNote {
+            id: "sqlite-busy-timeout-old".into(),
+            tier: NoteTier::Lesson,
+            title: "Old busy timeout".into(),
+            project: Some("memvault".into()),
+            summary: None,
+            tags: vec!["sqlite".into()],
+            sources: vec!["2026-12-25-sqlite-wal".into()],
+            supersedes: vec![],
+            contradicts: vec![],
+            assumptions: vec![],
+            scope: Some("memvault".into()),
+            statement: None,
+            tier_raw: None,
+            wikilinks: vec![],
+            updated_at: "2026-12-25T12:05:00Z".into(),
+            rel_path: "lessons/sqlite-busy-timeout-old.md".into(),
+            abs_path: PathBuf::from("lessons/sqlite-busy-timeout-old.md"),
+            body: "Old lesson body".into(),
+        };
+        let new_lesson = ParsedNote {
+            id: "sqlite-wal-and-busy-timeout".into(),
+            tier: NoteTier::Lesson,
+            title: "WAL and busy timeout".into(),
+            project: Some("memvault".into()),
+            summary: None,
+            tags: vec!["sqlite".into()],
+            sources: vec!["2026-12-25-sqlite-wal".into()],
+            supersedes: vec!["sqlite-busy-timeout-old".into()],
+            contradicts: vec![],
+            assumptions: vec![],
+            scope: Some("memvault".into()),
+            statement: None,
+            tier_raw: None,
+            wikilinks: vec![],
+            updated_at: "2026-12-25T12:10:00Z".into(),
+            rel_path: "lessons/sqlite-wal-and-busy-timeout.md".into(),
+            abs_path: PathBuf::from("lessons/sqlite-wal-and-busy-timeout.md"),
+            body: "New lesson body".into(),
+        };
+
+        let notes = [session, old_lesson, new_lesson];
+        let views = evaluate_views(&notes);
+        store.replace_semantic_all(&notes, &views).unwrap();
+        store.refresh_atms().unwrap();
+
+        let m = store.session_measure("2026-12-25-sqlite-wal").unwrap();
+        // sqlite-wal-and-busy-timeout is the one live lesson derived from it
+        // (the old lesson is killed by supersedes).
+        assert_eq!(m.live_fact_count, 1);
+        assert!(m.min_ts > 0 && m.tag_bloom != 0);
+    }
+}
+
+fn parse_ts_seconds(s: &str) -> i64 {
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.timestamp())
+        .unwrap_or_else(|_| Utc::now().timestamp())
 }

@@ -21,7 +21,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize vault folders (raw/sessions, lessons, _views, .mem)
+    /// Initialize vault folders (raw/sessions, lessons, _assumptions, _views, .mem)
     Init,
     /// Rebuild Tantivy, SQLite FTS5, Datalog semantic + tree views, and Obsidian _views/
     Rebuild,
@@ -41,7 +41,7 @@ enum Commands {
     },
     /// Read a single note by ID
     Get { id: String },
-    /// Inspect a semantic Datalog view (active|superseded|ungrounded|conflicts|project)
+    /// Inspect a semantic Datalog view (active|superseded|ungrounded|conflicts|project|assumptions|live)
     Views {
         #[arg(long, default_value = "active")]
         kind: String,
@@ -64,6 +64,9 @@ enum Commands {
         supersedes: Vec<String>,
         #[arg(long, value_delimiter = ',')]
         contradicts: Vec<String>,
+        /// Assumption IDs this lesson depends on (ATMS justifications)
+        #[arg(long, value_delimiter = ',')]
+        assumptions: Vec<String>,
         #[arg(long)]
         body: String,
     },
@@ -120,6 +123,28 @@ enum Commands {
     PendingCompactions {
         #[arg(long)]
         scope: Option<String>,
+    },
+    /// Deterministic monoidal budget zoom: fit the best context for a scope into N tokens
+    ZoomBudget {
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long, default_value = "")]
+        query: String,
+        #[arg(long, default_value_t = 2000)]
+        max_tokens: u32,
+    },
+    /// Retract an assumption and cascade staleness through ATMS + reaching definitions
+    RetractAssumption {
+        id: String,
+        #[arg(long, default_value = "retracted by user")]
+        reason: String,
+    },
+    /// Explain a fact's ATMS justification chain, kill edges, and conflicts
+    ExplainFact { id: String },
+    /// Record item IDs accessed by an agent to reinforce ACT-R activation
+    RecordAccess {
+        #[arg(required = true)]
+        ids: Vec<String>,
     },
     /// Import Claude Code JSONL transcripts (file or directory) into raw/sessions/
     ImportClaude {
@@ -206,6 +231,7 @@ async fn main() -> Result<()> {
             sources,
             supersedes,
             contradicts,
+            assumptions,
             body,
         } => {
             let path = engine.record_lesson(
@@ -216,6 +242,7 @@ async fn main() -> Result<()> {
                 &sources,
                 &supersedes,
                 &contradicts,
+                &assumptions,
                 &body,
             )?;
             println!("Saved lesson to {}", path.display());
@@ -268,6 +295,26 @@ async fn main() -> Result<()> {
         Commands::PendingCompactions { scope } => {
             let pending = engine.pending_compactions(scope.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&pending)?);
+        }
+        Commands::ZoomBudget {
+            scope,
+            query,
+            max_tokens,
+        } => {
+            let res = engine.zoom_to_budget(&scope, &query, max_tokens)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::RetractAssumption { id, reason } => {
+            let res = engine.retract_assumption(&id, &reason)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::ExplainFact { id } => {
+            let res = engine.explain_fact(&id)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::RecordAccess { ids } => {
+            let n = engine.record_access(&ids)?;
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "recorded": n }))?);
         }
         Commands::ImportClaude { path, project } => {
             let ids = import_claude_jsonl(&engine, &path, project.as_deref())?;

@@ -1,3 +1,4 @@
+pub mod atms;
 pub mod datalog;
 pub mod feedback;
 pub mod http;
@@ -5,6 +6,7 @@ pub mod import;
 pub mod mcp;
 pub mod model;
 pub mod parser;
+pub mod rank;
 pub mod search;
 pub mod store;
 pub mod tree;

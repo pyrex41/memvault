@@ -67,6 +67,8 @@ struct RecordLessonReq {
     supersedes: Vec<String>,
     #[serde(default)]
     contradicts: Vec<String>,
+    #[serde(default)]
+    assumptions: Vec<String>,
     body: String,
 }
 
@@ -95,6 +97,24 @@ struct FeedbackParams {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct ZoomBudgetReq {
+    scope: Option<String>,
+    query: Option<String>,
+    max_tokens: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct RetractReq {
+    assumption_id: String,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RecordAccessReq {
+    item_ids: Vec<String>,
+}
+
 pub async fn serve(engine: VaultEngine, bind: &str) -> Result<()> {
     let state = Arc::new(engine);
     let app = Router::new()
@@ -110,6 +130,10 @@ pub async fn serve(engine: VaultEngine, bind: &str) -> Result<()> {
         .route("/tree-nodes", post(handle_put_node))
         .route("/pending-compactions", get(handle_pending))
         .route("/feedback", post(handle_post_feedback).get(handle_get_feedback))
+        .route("/zoom-budget", post(handle_zoom_budget))
+        .route("/retract-assumption", post(handle_retract_assumption))
+        .route("/explain/:id", get(handle_explain_fact))
+        .route("/record-access", post(handle_record_access))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -179,6 +203,7 @@ async fn handle_record_lesson(
             &req.sources,
             &req.supersedes,
             &req.contradicts,
+            &req.assumptions,
             &req.body,
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -279,4 +304,49 @@ async fn handle_get_feedback(
         .read_feedback(p.limit)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({ "entries": entries })))
+}
+
+async fn handle_zoom_budget(
+    State(engine): State<Arc<VaultEngine>>,
+    Json(req): Json<ZoomBudgetReq>,
+) -> Result<Json<Value>, StatusCode> {
+    let res = engine
+        .zoom_to_budget(
+            req.scope.as_deref().unwrap_or("global"),
+            req.query.as_deref().unwrap_or(""),
+            req.max_tokens.unwrap_or(2000),
+        )
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(Json(res))
+}
+
+async fn handle_retract_assumption(
+    State(engine): State<Arc<VaultEngine>>,
+    Json(req): Json<RetractReq>,
+) -> Result<Json<Value>, StatusCode> {
+    let res = engine
+        .retract_assumption(
+            &req.assumption_id,
+            req.reason.as_deref().unwrap_or("retracted via HTTP"),
+        )
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(Json(res))
+}
+
+async fn handle_explain_fact(
+    State(engine): State<Arc<VaultEngine>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
+    let res = engine.explain_fact(&id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(res))
+}
+
+async fn handle_record_access(
+    State(engine): State<Arc<VaultEngine>>,
+    Json(req): Json<RecordAccessReq>,
+) -> Result<Json<Value>, StatusCode> {
+    let n = engine
+        .record_access(&req.item_ids)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "recorded": n })))
 }

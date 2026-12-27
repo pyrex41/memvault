@@ -109,6 +109,7 @@ pub fn parse_markdown_file(vault_root: &Path, abs_path: &Path) -> Result<ParsedN
     let sources = fm.sources.into_iter().map(|s| normalize_ref(&s)).collect();
     let supersedes = fm.supersedes.into_iter().map(|s| normalize_ref(&s)).collect();
     let contradicts = fm.contradicts.into_iter().map(|s| normalize_ref(&s)).collect();
+    let assumptions = fm.assumptions.into_iter().map(|s| normalize_ref(&s)).collect();
 
     Ok(ParsedNote {
         id,
@@ -120,6 +121,10 @@ pub fn parse_markdown_file(vault_root: &Path, abs_path: &Path) -> Result<ParsedN
         sources,
         supersedes,
         contradicts,
+        assumptions,
+        scope: fm.scope,
+        statement: fm.statement,
+        tier_raw: fm.tier,
         wikilinks,
         updated_at,
         rel_path,

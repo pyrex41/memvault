@@ -4,10 +4,12 @@ use crate::model::{
     TimelineEntry, TreeNode,
 };
 use crate::parser::parse_markdown_file;
+use crate::rank::compute_activation;
 use crate::search::TantivyIndex;
 use crate::store::SqliteStore;
 use crate::tree::{
-    compute_session_slots, make_tree_node, render_timeline, seed_frontmatter_leaves, zoom_node,
+    compute_session_slots, make_tree_node, recompute_tree_measures, render_timeline,
+    seed_frontmatter_leaves, zoom_budget, zoom_node,
 };
 use anyhow::Result;
 use chrono::Utc;
@@ -39,6 +41,7 @@ impl VaultEngine {
     pub fn init_layout(&self) -> Result<()> {
         fs::create_dir_all(self.root.join("raw").join("sessions"))?;
         fs::create_dir_all(self.root.join("lessons"))?;
+        fs::create_dir_all(self.root.join("_assumptions"))?;
         fs::create_dir_all(self.root.join("_views"))?;
         fs::create_dir_all(self.root.join(crate::feedback::FEEDBACK_DIR))?;
         fs::create_dir_all(self.root.join(".mem"))?;
@@ -83,6 +86,9 @@ impl VaultEngine {
         let pending = evaluate_pending_compactions(&slots, &existing_keys);
         store.replace_pending_compactions(&pending)?;
 
+        let atms = store.refresh_atms()?;
+        recompute_tree_measures(&mut store)?;
+
         let tantivy = TantivyIndex::open_or_create(&self.tantivy_dir())?;
         tantivy.rebuild(&notes)?;
 
@@ -95,6 +101,8 @@ impl VaultEngine {
             ungrounded_lessons: views.ungrounded_lessons.len(),
             conflict_pairs: views.conflict_pairs.len(),
             pending_compactions: pending.len(),
+            live_facts: atms.live_facts.len(),
+            atms_conflicts: atms.conflicts.len(),
         })
     }
 
@@ -209,11 +217,13 @@ impl VaultEngine {
             }
         };
 
+        let activation = compute_activation(&store)?;
         store.enrich_hits(
             candidates,
             q.tier,
             q.project.as_deref(),
             q.include_superseded,
+            &activation,
             q.limit,
         )
     }
@@ -266,6 +276,7 @@ impl VaultEngine {
         let existing_keys = store.existing_tree_keys()?;
         let pending = evaluate_pending_compactions(&slots, &existing_keys);
         store.replace_pending_compactions(&pending)?;
+        recompute_tree_measures(&mut store)?;
         self.export_scope_timeline(&store, scope)?;
         Ok(node)
     }
@@ -327,6 +338,7 @@ impl VaultEngine {
         sources: &[String],
         supersedes: &[String],
         contradicts: &[String],
+        assumptions: &[String],
         body: &str,
     ) -> Result<PathBuf> {
         let dir = self.root.join("lessons");
@@ -357,6 +369,10 @@ impl VaultEngine {
             let quoted: Vec<String> = contradicts.iter().map(|s| format!("\"[[{s}]]\"")).collect();
             md.push_str(&format!("contradicts: [{}]\n", quoted.join(", ")));
         }
+        if !assumptions.is_empty() {
+            let quoted: Vec<String> = assumptions.iter().map(|s| format!("\"[[{s}]]\"")).collect();
+            md.push_str(&format!("assumptions: [{}]\n", quoted.join(", ")));
+        }
         md.push_str("---\n\n");
         md.push_str(body);
         md.push('\n');
@@ -364,5 +380,53 @@ impl VaultEngine {
         fs::write(&path, md)?;
         self.rebuild()?;
         Ok(path)
+    }
+
+    /// Retract an assumption and cascade staleness through ATMS + reaching
+    /// definitions. Markdown is never deleted; the assumption's status becomes
+    /// `retracted` in SQLite and rebuild preserves it.
+    pub fn retract_assumption(&self, assumption_id: &str, reason: &str) -> Result<Value> {
+        let mut store = SqliteStore::open(&self.db_path())?;
+        let before = store.live_fact_set()?;
+        let Some((prev_status, valid_to)) = store.retract_assumption(assumption_id, reason)? else {
+            anyhow::bail!("unknown assumption: {assumption_id}");
+        };
+        if prev_status == "active" {
+            drop(store);
+            self.rebuild()?;
+        }
+        let store = SqliteStore::open(&self.db_path())?;
+        let after = store.live_fact_set()?;
+        let mut invalidated: Vec<String> = before.difference(&after).cloned().collect();
+        let mut activated: Vec<String> = after.difference(&before).cloned().collect();
+        invalidated.sort();
+        activated.sort();
+
+        Ok(serde_json::json!({
+            "assumption_id": assumption_id,
+            "previous_status": prev_status,
+            "status": "retracted",
+            "valid_to": valid_to,
+            "reason": reason,
+            "invalidated_facts": invalidated,
+            "activated_facts": activated,
+            "live_facts": after.len(),
+            "explain": store.explain_fact(assumption_id)?,
+        }))
+    }
+
+    pub fn explain_fact(&self, fact_id: &str) -> Result<Value> {
+        let store = SqliteStore::open(&self.db_path())?;
+        store.explain_fact(fact_id)
+    }
+
+    pub fn zoom_to_budget(&self, scope: &str, query: &str, max_tokens: u32) -> Result<Value> {
+        let store = SqliteStore::open(&self.db_path())?;
+        zoom_budget(&store, scope, query, max_tokens)
+    }
+
+    pub fn record_access(&self, item_ids: &[String]) -> Result<usize> {
+        let mut store = SqliteStore::open(&self.db_path())?;
+        store.record_access(item_ids)
     }
 }
