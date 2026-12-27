@@ -1,0 +1,248 @@
+use crate::model::{NoteTier, SearchEngine, SearchQuery};
+use crate::vault::VaultEngine;
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+
+pub fn run_stdio_server(engine: &VaultEngine) -> Result<()> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                });
+                writeln!(stdout, "{err}")?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // Notifications have no id and expect no response.
+        if id.is_none() {
+            continue;
+        }
+
+        let response = match handle_method(engine, method, params) {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err(e) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": e.to_string() }
+            }),
+        };
+
+        writeln!(stdout, "{response}")?;
+        stdout.flush()?;
+    }
+
+    Ok(())
+}
+
+fn handle_method(engine: &VaultEngine, method: &str, params: Value) -> Result<Value> {
+    match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "memvault", "version": "0.1.0" }
+        })),
+        "tools/list" => Ok(json!({
+            "tools": [
+                {
+                    "name": "search_lessons",
+                    "description": "Search active distilled lessons using Tantivy/FTS5 filtered through Datalog materialized views.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string" },
+                            "project": { "type": "string" },
+                            "include_superseded": { "type": "boolean" },
+                            "engine": { "type": "string", "enum": ["tantivy", "fts5", "hybrid"] },
+                            "limit": { "type": "integer" }
+                        },
+                        "required": ["query"]
+                    }
+                },
+                {
+                    "name": "search_sessions",
+                    "description": "Search immutable raw session logs for deep provenance or older details.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string" },
+                            "limit": { "type": "integer" }
+                        },
+                        "required": ["query"]
+                    }
+                },
+                {
+                    "name": "get_note",
+                    "description": "Read a full lesson or raw session note by ID.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "id": { "type": "string" } },
+                        "required": ["id"]
+                    }
+                },
+                {
+                    "name": "record_lesson",
+                    "description": "Write an atomic distilled lesson to the Obsidian vault and refresh Datalog materialized views.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "title": { "type": "string" },
+                            "project": { "type": "string" },
+                            "tags": { "type": "array", "items": { "type": "string" } },
+                            "sources": { "type": "array", "items": { "type": "string" } },
+                            "supersedes": { "type": "array", "items": { "type": "string" } },
+                            "contradicts": { "type": "array", "items": { "type": "string" } },
+                            "body": { "type": "string" }
+                        },
+                        "required": ["id", "title", "body"]
+                    }
+                },
+                {
+                    "name": "archive_session",
+                    "description": "Dump a raw session transcript into raw/sessions/YYYY/MM/ and re-index.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "title": { "type": "string" },
+                            "project": { "type": "string" },
+                            "tags": { "type": "array", "items": { "type": "string" } },
+                            "body": { "type": "string" }
+                        },
+                        "required": ["id", "title", "body"]
+                    }
+                },
+                {
+                    "name": "query_views",
+                    "description": "Query materialized Datalog views (active, superseded, ungrounded, conflicts, project).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["active", "superseded", "ungrounded", "conflicts", "project"] },
+                            "project": { "type": "string" }
+                        },
+                        "required": ["kind"]
+                    }
+                }
+            ]
+        })),
+        "tools/call" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let payload = dispatch_tool(engine, name, args)?;
+            Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&payload)?
+                }]
+            }))
+        }
+        other => anyhow::bail!("unsupported MCP method: {other}"),
+    }
+}
+
+fn str_vec(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn dispatch_tool(engine: &VaultEngine, name: &str, args: Value) -> Result<Value> {
+    match name {
+        "search_lessons" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let project = args.get("project").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let include_superseded = args
+                .get("include_superseded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let search_engine = match args.get("engine").and_then(|v| v.as_str()).unwrap_or("hybrid") {
+                "tantivy" => SearchEngine::Tantivy,
+                "fts5" => SearchEngine::Fts5,
+                _ => SearchEngine::Hybrid,
+            };
+            let hits = engine.search(&SearchQuery {
+                query,
+                tier: Some(NoteTier::Lesson),
+                project,
+                include_superseded,
+                engine: search_engine,
+                limit,
+            })?;
+            Ok(json!({ "hits": hits }))
+        }
+        "search_sessions" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let hits = engine.search(&SearchQuery {
+                query,
+                tier: Some(NoteTier::Session),
+                project: None,
+                include_superseded: true,
+                engine: SearchEngine::Hybrid,
+                limit,
+            })?;
+            Ok(json!({ "hits": hits }))
+        }
+        "get_note" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(json!({ "note": engine.get_note(id)? }))
+        }
+        "record_lesson" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("lesson");
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or(id);
+            let project = args.get("project").and_then(|v| v.as_str());
+            let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let path = engine.record_lesson(
+                id,
+                title,
+                project,
+                &str_vec(&args, "tags"),
+                &str_vec(&args, "sources"),
+                &str_vec(&args, "supersedes"),
+                &str_vec(&args, "contradicts"),
+                body,
+            )?;
+            Ok(json!({ "saved": path.display().to_string() }))
+        }
+        "archive_session" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("session");
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or(id);
+            let project = args.get("project").and_then(|v| v.as_str());
+            let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let path = engine.archive_session(id, title, project, &str_vec(&args, "tags"), body)?;
+            Ok(json!({ "saved": path.display().to_string() }))
+        }
+        "query_views" => {
+            let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("active");
+            let project = args.get("project").and_then(|v| v.as_str());
+            let rows = engine.list_view(kind, project)?;
+            Ok(json!({ "view": kind, "rows": rows }))
+        }
+        other => anyhow::bail!("unknown tool: {other}"),
+    }
+}

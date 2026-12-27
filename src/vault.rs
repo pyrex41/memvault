@@ -1,0 +1,262 @@
+use crate::datalog::{evaluate_views, MaterializedViews};
+use crate::model::{NoteTier, ParsedNote, RebuildStats, SearchEngine, SearchHit, SearchQuery};
+use crate::parser::parse_markdown_file;
+use crate::search::TantivyIndex;
+use crate::store::SqliteStore;
+use anyhow::Result;
+use chrono::Utc;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+pub struct VaultEngine {
+    pub root: PathBuf,
+}
+
+impl VaultEngine {
+    pub fn new(root: impl AsRef<Path>) -> Self {
+        Self {
+            root: root.as_ref().to_path_buf(),
+        }
+    }
+
+    fn db_path(&self) -> PathBuf {
+        self.root.join(".mem").join("views.db")
+    }
+
+    fn tantivy_dir(&self) -> PathBuf {
+        self.root.join(".mem").join("tantivy")
+    }
+
+    pub fn init_layout(&self) -> Result<()> {
+        fs::create_dir_all(self.root.join("raw").join("sessions"))?;
+        fs::create_dir_all(self.root.join("lessons"))?;
+        fs::create_dir_all(self.root.join("_views"))?;
+        fs::create_dir_all(self.root.join(".mem"))?;
+        Ok(())
+    }
+
+    pub fn scan_notes(&self) -> Result<Vec<ParsedNote>> {
+        let mut notes = Vec::new();
+        for entry in WalkDir::new(&self.root)
+            .into_iter()
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                name != ".mem" && name != ".git" && name != ".obsidian" && name != "_views"
+            })
+            .filter_map(|e| e.ok())
+        {
+            if entry.file_type().is_file()
+                && entry.path().extension().and_then(|s| s.to_str()) == Some("md")
+            {
+                notes.push(parse_markdown_file(&self.root, entry.path())?);
+            }
+        }
+        Ok(notes)
+    }
+
+    pub fn rebuild(&self) -> Result<RebuildStats> {
+        self.init_layout()?;
+        let notes = self.scan_notes()?;
+        let views = evaluate_views(&notes);
+
+        let mut store = SqliteStore::open(&self.db_path())?;
+        store.replace_all(&notes, &views)?;
+
+        let tantivy = TantivyIndex::open_or_create(&self.tantivy_dir())?;
+        tantivy.rebuild(&notes)?;
+
+        self.export_obsidian_views(&notes, &views)?;
+
+        Ok(RebuildStats {
+            notes_indexed: notes.len(),
+            active_lessons: views.active_lessons.len(),
+            superseded_lessons: views.superseded_lessons.len(),
+            ungrounded_lessons: views.ungrounded_lessons.len(),
+            conflict_pairs: views.conflict_pairs.len(),
+        })
+    }
+
+    fn export_obsidian_views(&self, notes: &[ParsedNote], views: &MaterializedViews) -> Result<()> {
+        let by_id: HashMap<&str, &ParsedNote> = notes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let views_dir = self.root.join("_views");
+        fs::create_dir_all(&views_dir)?;
+
+        let mut active_md = String::from("# Active Lessons (Materialized View)\n\n| Lesson | Project | Updated |\n| :--- | :--- | :--- |\n");
+        for id in &views.active_lessons {
+            if let Some(n) = by_id.get(id.as_str()) {
+                active_md.push_str(&format!(
+                    "| [[{}]] — {} | {} | {} |\n",
+                    n.id,
+                    n.title.replace('|', "\\|"),
+                    n.project.as_deref().unwrap_or("—"),
+                    n.updated_at
+                ));
+            }
+        }
+        fs::write(views_dir.join("active-lessons.md"), active_md)?;
+
+        let mut conflict_md = String::from("# Active Conflicts (Materialized View)\n\n| Lesson A | Lesson B |\n| :--- | :--- |\n");
+        for (a, b) in &views.conflict_pairs {
+            conflict_md.push_str(&format!("| [[{}]] | [[{}]] |\n", a, b));
+        }
+        fs::write(views_dir.join("conflicts.md"), conflict_md)?;
+
+        let mut ungrounded_md = String::from("# Ungrounded Lessons (Missing Session Provenance)\n\n");
+        for id in &views.ungrounded_lessons {
+            ungrounded_md.push_str(&format!("- [[{}]]\n", id));
+        }
+        fs::write(views_dir.join("ungrounded.md"), ungrounded_md)?;
+
+        Ok(())
+    }
+
+    pub fn search(&self, q: &SearchQuery) -> Result<Vec<SearchHit>> {
+        let store = SqliteStore::open(&self.db_path())?;
+        let fetch_limit = (q.limit * 4).max(20);
+
+        let candidates = match q.engine {
+            SearchEngine::Tantivy => {
+                let tantivy = TantivyIndex::open_or_create(&self.tantivy_dir())?;
+                tantivy.search(&q.query, fetch_limit)?
+            }
+            SearchEngine::Fts5 => store.fts5_search(&q.query, q.tier, fetch_limit)?,
+            SearchEngine::Hybrid => {
+                // Reciprocal Rank Fusion (RRF) over Tantivy + SQLite FTS5
+                let tantivy = TantivyIndex::open_or_create(&self.tantivy_dir())?;
+                let t_hits = tantivy.search(&q.query, fetch_limit).unwrap_or_default();
+                let f_hits = store
+                    .fts5_search(&q.query, q.tier, fetch_limit)
+                    .unwrap_or_default();
+
+                let mut scores: HashMap<String, (f32, String)> = HashMap::new();
+                for (rank, (id, _, snip)) in t_hits.into_iter().enumerate() {
+                    let rrf = 1.0 / (60.0 + rank as f32 + 1.0);
+                    scores
+                        .entry(id)
+                        .and_modify(|(s, _)| *s += rrf)
+                        .or_insert((rrf, snip));
+                }
+                for (rank, (id, _, snip)) in f_hits.into_iter().enumerate() {
+                    let rrf = 1.0 / (60.0 + rank as f32 + 1.0);
+                    scores
+                        .entry(id)
+                        .and_modify(|(s, _)| *s += rrf)
+                        .or_insert((rrf, snip));
+                }
+                let mut merged: Vec<(String, f32, String)> = scores
+                    .into_iter()
+                    .map(|(id, (s, snip))| (id, s, snip))
+                    .collect();
+                merged.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                merged
+            }
+        };
+
+        store.enrich_hits(
+            candidates,
+            q.tier,
+            q.project.as_deref(),
+            q.include_superseded,
+            q.limit,
+        )
+    }
+
+    pub fn get_note(&self, id: &str) -> Result<Option<serde_json::Value>> {
+        let store = SqliteStore::open(&self.db_path())?;
+        store.get_note_full(id)
+    }
+
+    pub fn list_view(&self, kind: &str, project: Option<&str>) -> Result<Vec<serde_json::Value>> {
+        let store = SqliteStore::open(&self.db_path())?;
+        store.list_view(kind, project)
+    }
+
+    pub fn archive_session(
+        &self,
+        id: &str,
+        title: &str,
+        project: Option<&str>,
+        tags: &[String],
+        body: &str,
+    ) -> Result<PathBuf> {
+        let now = Utc::now();
+        let dir = self
+            .root
+            .join("raw")
+            .join("sessions")
+            .join(now.format("%Y").to_string())
+            .join(now.format("%m").to_string());
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{id}.md"));
+
+        let mut md = format!(
+            "---\nid: {id}\ntier: session\ntitle: \"{}\"\nupdated_at: \"{}\"\n",
+            title.replace('"', "\\\""),
+            now.to_rfc3339()
+        );
+        if let Some(p) = project {
+            md.push_str(&format!("project: {p}\n"));
+        }
+        if !tags.is_empty() {
+            md.push_str(&format!("tags: [{}]\n", tags.join(", ")));
+        }
+        md.push_str("---\n\n");
+        md.push_str(body);
+        md.push('\n');
+
+        fs::write(&path, md)?;
+        self.rebuild()?;
+        Ok(path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_lesson(
+        &self,
+        id: &str,
+        title: &str,
+        project: Option<&str>,
+        tags: &[String],
+        sources: &[String],
+        supersedes: &[String],
+        contradicts: &[String],
+        body: &str,
+    ) -> Result<PathBuf> {
+        let dir = self.root.join("lessons");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{id}.md"));
+        let now = Utc::now().to_rfc3339();
+
+        let mut md = format!(
+            "---\nid: {id}\ntier: lesson\ntitle: \"{}\"\nupdated_at: \"{}\"\n",
+            title.replace('"', "\\\""),
+            now
+        );
+        if let Some(p) = project {
+            md.push_str(&format!("project: {p}\n"));
+        }
+        if !tags.is_empty() {
+            md.push_str(&format!("tags: [{}]\n", tags.join(", ")));
+        }
+        if !sources.is_empty() {
+            let quoted: Vec<String> = sources.iter().map(|s| format!("\"[[{s}]]\"")).collect();
+            md.push_str(&format!("sources: [{}]\n", quoted.join(", ")));
+        }
+        if !supersedes.is_empty() {
+            let quoted: Vec<String> = supersedes.iter().map(|s| format!("\"[[{s}]]\"")).collect();
+            md.push_str(&format!("supersedes: [{}]\n", quoted.join(", ")));
+        }
+        if !contradicts.is_empty() {
+            let quoted: Vec<String> = contradicts.iter().map(|s| format!("\"[[{s}]]\"")).collect();
+            md.push_str(&format!("contradicts: [{}]\n", quoted.join(", ")));
+        }
+        md.push_str("---\n\n");
+        md.push_str(body);
+        md.push('\n');
+
+        fs::write(&path, md)?;
+        self.rebuild()?;
+        Ok(path)
+    }
+}
