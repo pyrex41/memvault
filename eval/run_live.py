@@ -95,7 +95,7 @@ def read_feedback_delta(vault_dir: Path, before: str) -> int:
     if after == before:
         return 0
     new_chunk = after[len(before):] if after.startswith(before) else after
-    return sum(1 for line in new_chunk.splitlines() if line.startswith("### ") or line.startswith("- "))
+    return sum(1 for line in new_chunk.splitlines() if line.startswith("## "))
 
 
 def main():

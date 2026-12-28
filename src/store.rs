@@ -827,18 +827,25 @@ impl SqliteStore {
         if let Some(r) = rows.next()? {
             let sources = self.sources_map()?.remove(id).unwrap_or_default();
             let active = self.active_lesson_set()?.contains(id);
+            let tier: String = r.get(1)?;
+            let live = if tier == "lesson" {
+                self.live_fact_set()?.contains(id)
+            } else {
+                true
+            };
             let tags = self.list_note_tags(id)?;
             let paths = self.list_note_paths(id)?;
             let symbols = self.list_note_symbols(id)?;
             Ok(Some(serde_json::json!({
                 "id": r.get::<_, String>(0)?,
-                "tier": r.get::<_, String>(1)?,
+                "tier": tier,
                 "title": r.get::<_, String>(2)?,
                 "project": r.get::<_, Option<String>>(3)?,
                 "summary": r.get::<_, Option<String>>(4)?,
                 "updated_at": r.get::<_, String>(5)?,
                 "rel_path": r.get::<_, String>(6)?,
                 "active": active,
+                "live": live,
                 "sources": sources,
                 "tags": tags,
                 "paths": paths,
