@@ -1,13 +1,12 @@
-//! Phase 2: Zero-LLM ingest triage for `record_lesson`.
+//! Zero-LLM ingest triage run silently inside `remember`.
 //!
-//! Scores existing ATMS-live lessons in the same scope using Tantivy BM25,
-//! canonical tag/path/symbol Jaccard overlap, shared assumptions, and a
-//! lightweight opposite-polarity heuristic to surface `possible_supersedes`
-//! and `possible_conflicts` without calling any LLM or auto-mutating notes.
+//! Scores existing active lessons in the same scope using Tantivy BM25,
+//! lowercase tag/path/symbol Jaccard overlap, and an opposite-polarity
+//! directive heuristic to surface `possible_supersedes` and
+//! `possible_conflicts`.
 
-use crate::egraph::Canonicalizer;
 use crate::search::TantivyIndex;
-use crate::store::{LiveLessonMeta, SqliteStore};
+use crate::store::{ActiveLessonMeta, SqliteStore};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -32,17 +31,24 @@ pub struct TriageInput<'a> {
     pub title: &'a str,
     pub project: Option<&'a str>,
     pub tags: &'a [String],
-    pub aliases: &'a [String],
     pub paths: &'a [String],
     pub symbols: &'a [String],
-    pub assumptions: &'a [String],
     pub body: &'a str,
 }
 
 const POLARITY_PAIRS: &[(&[&str], &[&str])] = &[
-    (&["always", "must", "require", "required"], &["never", "avoid", "forbid", "forbidden", "do not", "don't"]),
-    (&["enable", "enabled", "allow", "allowed"], &["disable", "disabled", "disallow", "block", "blocked"]),
-    (&["use", "prefer", "include"], &["avoid", "ban", "exclude", "remove", "drop"]),
+    (
+        &["always", "must", "require", "required"],
+        &["never", "avoid", "forbid", "forbidden", "do not", "don't"],
+    ),
+    (
+        &["enable", "enabled", "allow", "allowed"],
+        &["disable", "disabled", "disallow", "block", "blocked"],
+    ),
+    (
+        &["use", "prefer", "include"],
+        &["avoid", "ban", "exclude", "remove", "drop"],
+    ),
 ];
 
 fn tokenize_words(text: &str) -> Vec<String> {
@@ -106,15 +112,10 @@ fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> (f32, Vec<String>) {
     (score, shared)
 }
 
-fn canonical_feature_set(
-    tags: &[String],
-    paths: &[String],
-    symbols: &[String],
-    canon: &Canonicalizer,
-) -> HashSet<String> {
+fn feature_set(tags: &[String], paths: &[String], symbols: &[String]) -> HashSet<String> {
     let mut out = HashSet::new();
     for t in tags {
-        let c = canon.canonical(t);
+        let c = t.trim().to_lowercase();
         if !c.is_empty() {
             out.insert(c);
         }
@@ -126,7 +127,7 @@ fn canonical_feature_set(
         }
     }
     for s in symbols {
-        let c = canon.canonical(s);
+        let c = s.trim().to_lowercase();
         if !c.is_empty() {
             out.insert(c);
         }
@@ -134,27 +135,15 @@ fn canonical_feature_set(
     out
 }
 
-/// Evaluate existing ATMS-live lessons against a candidate new lesson.
+/// Evaluate existing active lessons against a candidate new lesson.
 pub fn triage_lesson(
     store: &SqliteStore,
     tantivy: Option<&TantivyIndex>,
     input: &TriageInput<'_>,
 ) -> Result<TriageReport> {
-    let mut canon = store.load_canonicalizer()?;
-    for alias in input.aliases {
-        canon.union(input.id, alias);
-        for t in input.tags {
-            if t.eq_ignore_ascii_case(alias) {
-                canon.union(input.id, t);
-            }
-        }
-    }
-    canon.finalize();
-
-    let live_lessons: Vec<LiveLessonMeta> = store.list_live_lessons_meta()?;
+    let active_lessons: Vec<ActiveLessonMeta> = store.list_active_lessons_meta()?;
     let target_scope = input.project.unwrap_or("global");
 
-    // Lexical top-10 BM25 scores from Tantivy (best effort; query syntax failures don't block writes).
     let mut lexical_scores: HashMap<String, f32> = HashMap::new();
     if let Some(idx) = tantivy {
         let q = sanitize_tantivy_query(input.title, input.body);
@@ -172,39 +161,23 @@ pub fn triage_lesson(
         }
     }
 
-    let new_features = canonical_feature_set(input.tags, input.paths, input.symbols, &canon);
-    let new_assumptions: HashSet<String> = input
-        .assumptions
-        .iter()
-        .map(|a| canon.canonical(a))
-        .collect();
+    let new_features = feature_set(input.tags, input.paths, input.symbols);
     let new_text = format!("{} {}", input.title, input.body);
     let new_words: HashSet<String> = tokenize_words(&new_text).into_iter().collect();
 
     let mut report = TriageReport::default();
 
-    for cand in live_lessons {
+    for cand in active_lessons {
         if cand.id == input.id {
             continue;
         }
-        // Only triage within the same scope (or when either is global).
-        if cand.scope != target_scope && cand.scope != "global" && target_scope != "global" {
+        let cand_scope = cand.project.as_deref().unwrap_or("global");
+        if cand_scope != target_scope && cand_scope != "global" && target_scope != "global" {
             continue;
         }
 
-        let cand_features =
-            canonical_feature_set(&cand.tags, &cand.paths, &cand.symbols, &canon);
+        let cand_features = feature_set(&cand.tags, &cand.paths, &cand.symbols);
         let (feat_jaccard, shared_tags) = jaccard(&new_features, &cand_features);
-
-        let cand_assumptions: HashSet<String> = cand
-            .assumptions
-            .iter()
-            .map(|a| canon.canonical(a))
-            .collect();
-        let shared_assumptions: Vec<String> = new_assumptions
-            .intersection(&cand_assumptions)
-            .cloned()
-            .collect();
 
         let cand_text = format!("{} {}", cand.title, cand.body);
         let cand_words: HashSet<String> = tokenize_words(&cand_text).into_iter().collect();
@@ -212,16 +185,14 @@ pub fn triage_lesson(
         let bm25 = lexical_scores.get(&cand.id).copied().unwrap_or(0.0);
         let lexical = bm25.max(word_jaccard);
 
-        let combined = 0.55 * lexical + 0.35 * feat_jaccard + if !shared_assumptions.is_empty() { 0.15 } else { 0.0 };
+        let combined = 0.55 * lexical + 0.45 * feat_jaccard;
         let polarity_reason = has_opposite_polarity(&new_text, &cand_text);
 
         if let Some(reason) = polarity_reason {
-            if !shared_tags.is_empty() || lexical >= 0.25 || !shared_assumptions.is_empty() {
+            if !shared_tags.is_empty() || lexical >= 0.25 {
                 let mut detail = reason.to_string();
                 if !shared_tags.is_empty() {
                     detail.push_str(&format!(" on [{}]", shared_tags.join(", ")));
-                } else if !shared_assumptions.is_empty() {
-                    detail.push_str(&format!(" sharing assumption [{}]", shared_assumptions.join(", ")));
                 }
                 report.possible_conflicts.push(TriageCandidate {
                     id: cand.id,
@@ -241,7 +212,7 @@ pub fn triage_lesson(
                     lexical, feat_jaccard
                 )
             } else if !shared_tags.is_empty() {
-                format!("shared canonical tags/paths/symbols ({:.2})", feat_jaccard)
+                format!("shared tags/paths/symbols ({:.2})", feat_jaccard)
             } else {
                 format!("high lexical similarity ({:.2})", lexical)
             };
@@ -273,7 +244,6 @@ pub fn triage_lesson(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::datalog::evaluate_views;
     use crate::model::{NoteTier, ParsedNote};
     use std::path::{Path, PathBuf};
 
@@ -290,36 +260,23 @@ mod tests {
             sources: vec![],
             supersedes: vec![],
             contradicts: vec![],
-            assumptions: vec![],
-            aliases: vec![],
             paths: vec!["src/store.rs".into()],
             symbols: vec![],
-            scope: Some("memvault".into()),
-            statement: None,
-            status: None,
-            valid_to: None,
-            retract_reason: None,
-            tier_raw: None,
             wikilinks: vec![],
             updated_at: "2026-12-27T12:00:00Z".into(),
             rel_path: "lessons/always-wal.md".into(),
             abs_path: PathBuf::from("lessons/always-wal.md"),
             body: "Always enable WAL mode on SQLite connections.".into(),
         };
-        let notes = [existing];
-        let views = evaluate_views(&notes);
-        store.replace_semantic_all(&notes, &views).unwrap();
-        store.refresh_atms().unwrap();
+        store.replace_semantic_all(&[existing]).unwrap();
 
         let conflict_in = TriageInput {
             id: "disable-wal",
-            title: "Disable WAL mode".into(),
+            title: "Disable WAL mode",
             project: Some("memvault"),
             tags: &["sqlite".into(), "wal".into()],
-            aliases: &[],
             paths: &["src/store.rs".into()],
             symbols: &[],
-            assumptions: &[],
             body: "Never enable WAL mode on networked filesystems; disable WAL.",
         };
         let report = triage_lesson(&store, None, &conflict_in).unwrap();
@@ -329,13 +286,11 @@ mod tests {
 
         let super_in = TriageInput {
             id: "wal-busy-timeout",
-            title: "Always enable WAL mode with busy_timeout".into(),
+            title: "Always enable WAL mode with busy_timeout",
             project: Some("memvault"),
             tags: &["sqlite".into(), "wal".into()],
-            aliases: &[],
             paths: &["src/store.rs".into()],
             symbols: &[],
-            assumptions: &[],
             body: "Always enable WAL mode and set busy_timeout on SQLite connections.",
         };
         let report2 = triage_lesson(&store, None, &super_in).unwrap();

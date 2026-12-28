@@ -18,12 +18,22 @@ impl NoteTier {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "lesson" => NoteTier::Lesson,
             "session" => NoteTier::Session,
             _ => NoteTier::Other,
         }
+    }
+}
+
+/// Estimate token count from characters (~4 chars/token, ceil, minimum 1 for non-empty text).
+pub fn tokens_from_chars(chars: usize) -> u32 {
+    if chars == 0 {
+        0
+    } else {
+        chars.div_ceil(4) as u32
     }
 }
 
@@ -43,18 +53,9 @@ pub struct Frontmatter {
     #[serde(default)]
     pub contradicts: Vec<String>,
     #[serde(default)]
-    pub assumptions: Vec<String>,
-    #[serde(default)]
-    pub aliases: Vec<String>,
-    #[serde(default)]
     pub paths: Vec<String>,
     #[serde(default)]
     pub symbols: Vec<String>,
-    pub scope: Option<String>,
-    pub statement: Option<String>,
-    pub status: Option<String>,
-    pub valid_to: Option<i64>,
-    pub retract_reason: Option<String>,
     pub updated_at: Option<String>,
 }
 
@@ -69,16 +70,8 @@ pub struct ParsedNote {
     pub sources: Vec<String>,
     pub supersedes: Vec<String>,
     pub contradicts: Vec<String>,
-    pub assumptions: Vec<String>,
-    pub aliases: Vec<String>,
     pub paths: Vec<String>,
     pub symbols: Vec<String>,
-    pub scope: Option<String>,
-    pub statement: Option<String>,
-    pub status: Option<String>,
-    pub valid_to: Option<i64>,
-    pub retract_reason: Option<String>,
-    pub tier_raw: Option<String>,
     pub wikilinks: Vec<String>,
     pub updated_at: String,
     pub rel_path: String,
@@ -115,41 +108,8 @@ pub struct SearchHit {
     pub lexical_score: f32,
     pub activation: f32,
     pub active: bool,
-    pub live: bool,
     pub sources: Vec<String>,
     pub snippet: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TreeNode {
-    pub scope: String,
-    pub level: u32,
-    pub start_seq: u32,
-    pub span: u32,
-    pub summary: String,
-    pub char_len: usize,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingCompaction {
-    pub scope: String,
-    pub kind: String, // "leaf" | "merge"
-    pub level: u32,
-    pub start_seq: u32,
-    pub span: u32,
-    pub session_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TimelineEntry {
-    pub scope: String,
-    pub level: u32,
-    pub start_seq: u32,
-    pub span: u32,
-    pub session_id: Option<String>,
-    pub has_summary: bool,
-    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,7 +119,4 @@ pub struct RebuildStats {
     pub superseded_lessons: usize,
     pub ungrounded_lessons: usize,
     pub conflict_pairs: usize,
-    pub pending_compactions: usize,
-    pub live_facts: usize,
-    pub atms_conflicts: usize,
 }

@@ -1,32 +1,20 @@
-use crate::datalog::{evaluate_pending_compactions, evaluate_views, MaterializedViews};
 use crate::invariants::{check_invariants, InvariantsResult};
 use crate::model::{
-    ParsedNote, PendingCompaction, RebuildStats, SearchEngine, SearchHit, SearchQuery,
-    TimelineEntry, TreeNode,
+    ParsedNote, RebuildStats, SearchEngine, SearchHit, SearchQuery,
 };
 use crate::parser::parse_markdown_file;
-use crate::prolly::{
-    build_prolly_tree, collect_all_entries, diff_roots, hash_to_hex, hex_to_hash, ChunkConfig,
-    ChunkStore, FsChunkStore, Hash32, ProllyEntry, ProllyKey, ProllyNode,
-};
 use crate::rank::compute_activation;
 use crate::search::TantivyIndex;
-use crate::slice::{slice_session_text, SessionSlice};
+use crate::slice::slice_session_text;
 use crate::store::SqliteStore;
-use crate::tree::{
-    compute_session_slots, make_tree_node, recompute_tree_measures, render_timeline,
-    seed_frontmatter_leaves, zoom_budget, zoom_node,
-};
 use crate::triage::{triage_lesson, TriageCandidate, TriageInput};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,14 +48,9 @@ impl VaultEngine {
         self.mem_dir().join("tantivy")
     }
 
-    fn prolly_dir(&self) -> PathBuf {
-        self.mem_dir().join("prolly")
-    }
-
     pub fn init_layout(&self) -> Result<()> {
         fs::create_dir_all(self.root.join("raw").join("sessions"))?;
         fs::create_dir_all(self.root.join("lessons"))?;
-        fs::create_dir_all(self.root.join("_assumptions"))?;
         fs::create_dir_all(self.root.join("_views"))?;
         fs::create_dir_all(self.root.join(crate::feedback::FEEDBACK_DIR))?;
         fs::create_dir_all(self.mem_dir())?;
@@ -100,61 +83,32 @@ impl VaultEngine {
     pub fn rebuild(&self) -> Result<RebuildStats> {
         self.init_layout()?;
         let notes = self.scan_notes()?;
-        let views = evaluate_views(&notes);
-        let slots = compute_session_slots(&notes);
 
         let mut store = SqliteStore::open(&self.db_path())?;
-        store.replace_semantic_all(&notes, &views)?;
-        store.replace_session_slots(&slots)?;
-        seed_frontmatter_leaves(&store, &notes, &slots)?;
-
-        let existing_keys = store.existing_tree_keys()?;
-        let pending = evaluate_pending_compactions(&slots, &existing_keys);
-        store.replace_pending_compactions(&pending)?;
-
-        let atms = store.refresh_atms()?;
-        recompute_tree_measures(&mut store)?;
+        let stats = store.replace_semantic_all(&notes)?;
 
         let tantivy = TantivyIndex::open_or_create(&self.tantivy_dir())?;
         tantivy.rebuild(&notes)?;
 
-        self.export_obsidian_views(&store, &notes, &views)?;
-
-        // Keep Prolly tree snapshot in sync when tree nodes exist.
-        let _ = self.snapshot_prolly_with_store(&store);
-
-        Ok(RebuildStats {
-            notes_indexed: notes.len(),
-            active_lessons: views.active_lessons.len(),
-            superseded_lessons: views.superseded_lessons.len(),
-            ungrounded_lessons: views.ungrounded_lessons.len(),
-            conflict_pairs: views.conflict_pairs.len(),
-            pending_compactions: pending.len(),
-            live_facts: atms.live_facts.len(),
-            atms_conflicts: atms.conflicts.len(),
-        })
+        self.export_obsidian_views(&store, &notes)?;
+        Ok(stats)
     }
 
-    fn export_obsidian_views(
-        &self,
-        store: &SqliteStore,
-        notes: &[ParsedNote],
-        views: &MaterializedViews,
-    ) -> Result<()> {
+    fn export_obsidian_views(&self, store: &SqliteStore, notes: &[ParsedNote]) -> Result<()> {
         let views_dir = self.root.join("_views");
         fs::create_dir_all(&views_dir)?;
 
-        let live_set = store.live_fact_set()?;
-        let mut live_lessons: Vec<&ParsedNote> = notes
+        let active_set = store.active_lesson_set()?;
+        let mut active_lessons: Vec<&ParsedNote> = notes
             .iter()
-            .filter(|n| n.tier == crate::model::NoteTier::Lesson && live_set.contains(&n.id))
+            .filter(|n| n.tier == crate::model::NoteTier::Lesson && active_set.contains(&n.id))
             .collect();
-        live_lessons.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        active_lessons.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
 
         let mut active_md = String::from(
             "# Active Lessons (Materialized View)\n\n| Lesson | Project | Updated |\n| :--- | :--- | :--- |\n",
         );
-        for n in live_lessons {
+        for n in active_lessons {
             active_md.push_str(&format!(
                 "| [[{}]] — {} | {} | {} |\n",
                 n.id,
@@ -165,70 +119,34 @@ impl VaultEngine {
         }
         fs::write(views_dir.join("active-lessons.md"), active_md)?;
 
-        self.write_conflicts_md(store)?;
+        let mut conflict_md = String::from(
+            "# Active Conflicts (Materialized View)\n\n| Lesson A | Lesson B |\n| :--- | :--- |\n",
+        );
+        for row in store.list_view("conflicts", None)? {
+            let a = row["note_a"].as_str().unwrap_or("");
+            let b = row["note_b"].as_str().unwrap_or("");
+            conflict_md.push_str(&format!("| [[{a}]] | [[{b}]] |\n"));
+        }
+        fs::write(views_dir.join("conflicts.md"), conflict_md)?;
 
         let mut ungrounded_md =
             String::from("# Ungrounded Lessons (Missing Session Provenance)\n\n");
-        for id in &views.ungrounded_lessons {
-            ungrounded_md.push_str(&format!("- [[{}]]\n", id));
+        for row in store.list_view("ungrounded", None)? {
+            let id = row["id"].as_str().unwrap_or("");
+            ungrounded_md.push_str(&format!("- [[{id}]]\n"));
         }
         fs::write(views_dir.join("ungrounded.md"), ungrounded_md)?;
 
-        // Export chronological zoom timelines per scope
-        for scope in store.list_scopes()? {
-            self.export_scope_timeline(store, &scope)?;
-        }
-
-        Ok(())
-    }
-
-    fn write_conflicts_md(&self, store: &SqliteStore) -> Result<()> {
-        let views_dir = self.root.join("_views");
-        fs::create_dir_all(&views_dir)?;
-        let blame_map = store.list_conflict_blame_map()?;
-        let mut conflict_md = String::from(
-            "# Active Conflicts (Materialized View)\n\n| Scope | Lesson A | Lesson B | Blamed Assumptions |\n| :--- | :--- | :--- | :--- |\n",
-        );
-        for (scope, a, b) in store.list_atms_conflicts()? {
-            let blamed = blame_map
-                .get(&(scope.clone(), a.clone(), b.clone()))
-                .map(|v| v.join(", "))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "—".into());
-            conflict_md.push_str(&format!(
-                "| `{}` | [[{}]] | [[{}]] | {} |\n",
-                scope, a, b, blamed
-            ));
-        }
-        fs::write(views_dir.join("conflicts.md"), conflict_md)?;
-        Ok(())
-    }
-
-    fn export_scope_timeline(&self, store: &SqliteStore, scope: &str) -> Result<()> {
-        let views_dir = self.root.join("_views");
-        fs::create_dir_all(&views_dir)?;
-        let entries = render_timeline(store, scope, 8, None)?;
-        let safe_name = scope.replace(':', "-").replace('/', "_");
-        let mut md = format!("# Timeline: `{scope}` (Materialized Zoom Tree)\n\n");
-        for e in entries {
-            let link = e
-                .session_id
-                .as_deref()
-                .map(|id| format!(" ([[{id}]])"))
-                .unwrap_or_default();
-            md.push_str(&format!(
-                "- `{}+{}`{}: {}\n",
-                e.start_seq, e.span, link, e.text
-            ));
-        }
-        fs::write(views_dir.join(format!("timeline-{safe_name}.md")), md)?;
         Ok(())
     }
 
     pub fn search(&self, q: &SearchQuery) -> Result<Vec<SearchHit>> {
         let store = SqliteStore::open(&self.db_path())?;
-        let fetch_limit = (q.limit * 4).max(20);
+        if q.query.trim().is_empty() {
+            return store.list_recent(q.tier, q.project.as_deref(), q.limit);
+        }
 
+        let fetch_limit = (q.limit * 4).max(20);
         let candidates = match q.engine {
             SearchEngine::Tantivy => {
                 let tantivy = TantivyIndex::open_or_create(&self.tantivy_dir())?;
@@ -261,7 +179,7 @@ impl VaultEngine {
                     .into_iter()
                     .map(|(id, (s, snip))| (id, s, snip))
                     .collect();
-                merged.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                merged.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 merged
             }
         };
@@ -277,91 +195,39 @@ impl VaultEngine {
         )
     }
 
-    pub fn get_note(&self, id: &str) -> Result<Option<Value>> {
-        let store = SqliteStore::open(&self.db_path())?;
-        store.get_note_full(id)
+    /// Fetch a note by ID, automatically recording ACT-R access. When `target`
+    /// is provided on a session note, attaches a backward causal slice under `slice`.
+    pub fn get_note(
+        &self,
+        id: &str,
+        target: Option<&str>,
+        max_tokens: Option<u32>,
+    ) -> Result<Option<Value>> {
+        let mut store = SqliteStore::open(&self.db_path())?;
+        let Some(mut note) = store.get_note_full(id)? else {
+            return Ok(None);
+        };
+
+        // Passive ACT-R reinforcement on every read.
+        let _ = store.record_access(&[id.to_string()]);
+
+        if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            let is_session = note.get("tier").and_then(|v| v.as_str()) == Some("session");
+            if is_session {
+                let body = note.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                let slice = slice_session_text(id, body, t, max_tokens.unwrap_or(1200), 2);
+                if let Some(obj) = note.as_object_mut() {
+                    obj.insert("slice".into(), serde_json::to_value(slice)?);
+                }
+            }
+        }
+
+        Ok(Some(note))
     }
 
     pub fn list_view(&self, kind: &str, project: Option<&str>) -> Result<Vec<Value>> {
         let store = SqliteStore::open(&self.db_path())?;
         store.list_view(kind, project)
-    }
-
-    pub fn timeline(
-        &self,
-        scope: &str,
-        recent_leaves: u32,
-        max_chars: Option<usize>,
-    ) -> Result<Vec<TimelineEntry>> {
-        let store = SqliteStore::open(&self.db_path())?;
-        render_timeline(&store, scope, recent_leaves, max_chars)
-    }
-
-    pub fn zoom(
-        &self,
-        scope: &str,
-        start_seq: u32,
-        span: u32,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Value> {
-        let store = SqliteStore::open(&self.db_path())?;
-        zoom_node(&store, scope, start_seq, span, offset, limit)
-    }
-
-    pub fn zoom_filtered(
-        &self,
-        scope: &str,
-        start_seq: u32,
-        span: u32,
-        offset: usize,
-        limit: usize,
-        filter_path: Option<&str>,
-    ) -> Result<Value> {
-        let mut res = self.zoom(scope, start_seq, span, offset, limit)?;
-        if span == 1 {
-            if let Some(fp) = filter_path.map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some(sid) = res.get("session_id").and_then(|v| v.as_str()).map(String::from) {
-                    let max_tokens = if limit == 0 {
-                        4000
-                    } else {
-                        ((limit + 3) / 4).max(200) as u32
-                    };
-                    let slice = self.slice_session(&sid, fp, max_tokens, 2)?;
-                    if let Some(obj) = res.as_object_mut() {
-                        obj.insert("slice".into(), serde_json::to_value(slice)?);
-                    }
-                }
-            }
-        }
-        Ok(res)
-    }
-
-    pub fn put_tree_node(
-        &self,
-        scope: &str,
-        level: u32,
-        start_seq: u32,
-        summary: &str,
-    ) -> Result<TreeNode> {
-        let node = make_tree_node(scope, level, start_seq, summary)?;
-        let mut store = SqliteStore::open(&self.db_path())?;
-        store.upsert_tree_node(&node)?;
-
-        // Refresh Datalog pending compactions and Obsidian timeline mirror
-        let slots = store.list_session_slots(None)?;
-        let existing_keys = store.existing_tree_keys()?;
-        let pending = evaluate_pending_compactions(&slots, &existing_keys);
-        store.replace_pending_compactions(&pending)?;
-        recompute_tree_measures(&mut store)?;
-        self.export_scope_timeline(&store, scope)?;
-        let _ = self.snapshot_prolly_with_store(&store);
-        Ok(node)
-    }
-
-    pub fn pending_compactions(&self, scope: Option<&str>) -> Result<Vec<PendingCompaction>> {
-        let store = SqliteStore::open(&self.db_path())?;
-        store.list_pending_compactions(scope)
     }
 
     pub fn archive_session(
@@ -416,16 +282,13 @@ impl VaultEngine {
         title: &str,
         project: Option<&str>,
         tags: &[String],
-        aliases: &[String],
         paths: &[String],
         symbols: &[String],
         sources: &[String],
         supersedes: &[String],
         contradicts: &[String],
-        assumptions: &[String],
         body: &str,
     ) -> Result<RecordLessonOutput> {
-        // Phase 2: zero-LLM triage against existing ATMS-live lessons before write.
         let report = if self.db_path().exists() {
             let store = SqliteStore::open(&self.db_path())?;
             let tantivy = TantivyIndex::open_or_create(&self.tantivy_dir()).ok();
@@ -437,10 +300,8 @@ impl VaultEngine {
                     title,
                     project,
                     tags,
-                    aliases,
                     paths,
                     symbols,
-                    assumptions,
                     body,
                 },
             )
@@ -464,13 +325,6 @@ impl VaultEngine {
         }
         if !tags.is_empty() {
             md.push_str(&format!("tags: [{}]\n", tags.join(", ")));
-        }
-        if !aliases.is_empty() {
-            let quoted: Vec<String> = aliases
-                .iter()
-                .map(|a| format!("\"{}\"", a.replace('"', "\\\"")))
-                .collect();
-            md.push_str(&format!("aliases: [{}]\n", quoted.join(", ")));
         }
         if !paths.is_empty() {
             let quoted: Vec<String> = paths
@@ -498,10 +352,6 @@ impl VaultEngine {
             let quoted: Vec<String> = contradicts.iter().map(|s| format!("\"[[{s}]]\"")).collect();
             md.push_str(&format!("contradicts: [{}]\n", quoted.join(", ")));
         }
-        if !assumptions.is_empty() {
-            let quoted: Vec<String> = assumptions.iter().map(|s| format!("\"[[{s}]]\"")).collect();
-            md.push_str(&format!("assumptions: [{}]\n", quoted.join(", ")));
-        }
         md.push_str("---\n\n");
         md.push_str(body);
         md.push('\n');
@@ -516,265 +366,6 @@ impl VaultEngine {
         })
     }
 
-    /// Retract an assumption and cascade staleness through ATMS + reaching
-    /// definitions. Markdown is never deleted; the assumption's status becomes
-    /// `retracted` in both SQLite and `_assumptions/<id>.md`, and only ATMS
-    /// views and tree measures are refreshed.
-    pub fn retract_assumption(&self, assumption_id: &str, reason: &str) -> Result<Value> {
-        let mut store = SqliteStore::open(&self.db_path())?;
-        let before = store.live_fact_set()?;
-        let meta = store.get_assumption_meta(assumption_id)?;
-        let Some((prev_status, valid_to)) = store.retract_assumption(assumption_id, reason)? else {
-            anyhow::bail!("unknown assumption: {assumption_id}");
-        };
-
-        // Persist retraction in Markdown so deleting .mem/ preserves ATMS state.
-        let (scope, statement) = meta.unwrap_or_else(|| ("global".into(), assumption_id.into()));
-        let dir = self.root.join("_assumptions");
-        fs::create_dir_all(&dir)?;
-        let md_path = dir.join(format!("{assumption_id}.md"));
-        let md = format!(
-            "---\nid: {assumption_id}\ntier: assumption\nscope: \"{}\"\nstatement: \"{}\"\nstatus: retracted\nvalid_to: {valid_to}\nretract_reason: \"{}\"\nupdated_at: \"{}\"\n---\n\nRetracted: {}\n",
-            scope.replace('"', "\\\""),
-            statement.replace('"', "\\\""),
-            reason.replace('"', "\\\""),
-            Utc::now().to_rfc3339(),
-            reason
-        );
-        fs::write(&md_path, md)?;
-
-        if prev_status == "active" {
-            store.refresh_atms()?;
-            recompute_tree_measures(&mut store)?;
-            // Keep Obsidian materialized conflict view in sync without full rebuild.
-            self.write_conflicts_md(&store)?;
-        }
-
-        let after = store.live_fact_set()?;
-        let remaining_conflicts = store.list_atms_conflicts()?.len();
-        let mut invalidated: Vec<String> = before.difference(&after).cloned().collect();
-        let mut activated: Vec<String> = after.difference(&before).cloned().collect();
-        invalidated.sort();
-        activated.sort();
-
-        Ok(json!({
-            "assumption_id": assumption_id,
-            "previous_status": prev_status,
-            "status": "retracted",
-            "valid_to": valid_to,
-            "reason": reason,
-            "saved": md_path.display().to_string(),
-            "invalidated_facts": invalidated,
-            "activated_facts": activated,
-            "remaining_conflicts": remaining_conflicts,
-            "live_facts": after.len(),
-        }))
-    }
-
-    pub fn explain_fact(&self, fact_id: &str) -> Result<Value> {
-        let store = SqliteStore::open(&self.db_path())?;
-        store.explain_fact(fact_id)
-    }
-
-    pub fn zoom_to_budget(&self, scope: &str, query: &str, max_tokens: u32) -> Result<Value> {
-        let store = SqliteStore::open(&self.db_path())?;
-        zoom_budget(&store, scope, query, max_tokens)
-    }
-
-    pub fn record_access(&self, item_ids: &[String]) -> Result<usize> {
-        let mut store = SqliteStore::open(&self.db_path())?;
-        store.record_access(item_ids)
-    }
-
-    // --- Phase 0.3: Prolly tree snapshot / diff / chunk sync ---
-
-    pub fn prolly_head(&self) -> Result<Option<String>> {
-        let chunk_store = FsChunkStore::new(self.prolly_dir());
-        if let Some(h) = chunk_store.read_head() {
-            return Ok(Some(hash_to_hex(&h)));
-        }
-        if self.db_path().exists() {
-            let store = SqliteStore::open(&self.db_path())?;
-            return store.get_prolly_head("global");
-        }
-        Ok(None)
-    }
-
-    fn snapshot_prolly_with_store(&self, store: &SqliteStore) -> Result<Value> {
-        let measured = store.list_all_measured_nodes()?;
-        let node_count = measured.len();
-        let total_tokens: u32 = measured.iter().map(|m| m.measure.token_count).sum();
-        let entries: Vec<ProllyEntry> = measured
-            .into_iter()
-            .map(|m| ProllyEntry {
-                key: ProllyKey {
-                    scope: m.node.scope,
-                    level: m.node.level,
-                    start_seq: m.node.start_seq,
-                },
-                span: m.node.span,
-                summary: m.node.summary,
-                updated_at: m.node.updated_at,
-                measure: m.measure,
-            })
-            .collect();
-
-        let mut chunk_store = FsChunkStore::new(self.prolly_dir());
-        let root = build_prolly_tree(entries, ChunkConfig::default(), &mut chunk_store);
-        let root_hex = root.map(|h| hash_to_hex(&h));
-        if let Some(ref h) = root {
-            chunk_store.write_head(h)?;
-            let now = Utc::now().to_rfc3339();
-            let _ = store.upsert_prolly_head("global", &hash_to_hex(h), &now);
-        }
-
-        Ok(json!({
-            "root_hash": root_hex,
-            "chunk_count": chunk_store.chunk_count(),
-            "node_count": node_count,
-            "total_tokens": total_tokens,
-            "chunks_dir": self.prolly_dir().display().to_string(),
-        }))
-    }
-
-    pub fn prolly_snapshot(&self) -> Result<Value> {
-        let store = SqliteStore::open(&self.db_path())?;
-        self.snapshot_prolly_with_store(&store)
-    }
-
-    pub fn prolly_diff(&self, remote_root_hex: &str) -> Result<Value> {
-        let remote_root: Hash32 = hex_to_hash(remote_root_hex)
-            .ok_or_else(|| anyhow::anyhow!("invalid 64-char hex root hash: {remote_root_hex}"))?;
-        let chunk_store = FsChunkStore::new(self.prolly_dir());
-        let local_root = chunk_store.read_head();
-        let diff = diff_roots(local_root, Some(remote_root), &chunk_store);
-        Ok(serde_json::to_value(diff)?)
-    }
-
-    pub fn prolly_get_chunk(&self, hash_hex: &str) -> Result<Option<Vec<u8>>> {
-        let hash: Hash32 = hex_to_hash(hash_hex)
-            .ok_or_else(|| anyhow::anyhow!("invalid 64-char hex chunk hash: {hash_hex}"))?;
-        let chunk_store = FsChunkStore::new(self.prolly_dir());
-        Ok(chunk_store.get_raw(&hash))
-    }
-
-    pub fn prolly_put_chunk(&self, bytes: &[u8]) -> Result<String> {
-        let mut chunk_store = FsChunkStore::new(self.prolly_dir());
-        let hash = chunk_store
-            .put_raw(bytes)
-            .context("verifying and storing prolly chunk")?;
-        Ok(hash_to_hex(&hash))
-    }
-
-    pub fn prolly_put_chunk_checked(&self, expected_hex: &str, bytes: &[u8]) -> Result<String> {
-        let expected = hex_to_hash(expected_hex)
-            .ok_or_else(|| anyhow::anyhow!("invalid 64-char hex chunk hash: {expected_hex}"))?;
-        let actual: Hash32 = *blake3::hash(bytes).as_bytes();
-        if actual != expected {
-            anyhow::bail!(
-                "BLAKE3 hash mismatch: expected {expected_hex}, got {}",
-                hash_to_hex(&actual)
-            );
-        }
-        self.prolly_put_chunk(bytes)
-    }
-
-    /// Pull missing Prolly chunks from a peer HTTP server (`http://host:port`),
-    /// skipping any subtrees whose BLAKE3 hashes already exist locally, and
-    /// upsert changed `TreeNode`s into SQLite.
-    pub async fn prolly_pull_from_peer(&self, peer_url: &str) -> Result<Value> {
-        let head_json = http_get_bytes(peer_url, "/sync/head").await?;
-        let head_val: Value = serde_json::from_slice(&head_json)?;
-        let Some(remote_hex) = head_val.get("root_hash").and_then(|v| v.as_str()) else {
-            return Ok(json!({
-                "pulled": false,
-                "reason": "remote vault has no prolly HEAD",
-                "chunks_fetched": 0,
-                "nodes_imported": 0,
-            }));
-        };
-        let remote_root = hex_to_hash(remote_hex)
-            .ok_or_else(|| anyhow::anyhow!("invalid remote root hash: {remote_hex}"))?;
-
-        let mut chunk_store = FsChunkStore::new(self.prolly_dir());
-        let local_root = chunk_store.read_head();
-        if local_root == Some(remote_root) {
-            return Ok(json!({
-                "pulled": true,
-                "root_hash": remote_hex,
-                "chunks_fetched": 0,
-                "nodes_imported": 0,
-                "up_to_date": true,
-            }));
-        }
-
-        // BFS from remote_root, fetching only chunks missing locally.
-        let mut queue = vec![remote_root];
-        let mut visited = HashSet::new();
-        let mut chunks_fetched = 0usize;
-        let mut bytes_transferred = 0usize;
-
-        while let Some(hash) = queue.pop() {
-            if !visited.insert(hash) {
-                continue;
-            }
-            if !chunk_store.has_chunk(&hash) {
-                let hex = hash_to_hex(&hash);
-                let body = http_get_bytes(peer_url, &format!("/sync/chunks/{hex}")).await?;
-                let actual: Hash32 = *blake3::hash(&body).as_bytes();
-                if actual != hash {
-                    anyhow::bail!("corrupt chunk received from peer for {hex}");
-                }
-                chunk_store.put_raw(&body)?;
-                chunks_fetched += 1;
-                bytes_transferred += body.len();
-            }
-            if let Some(ProllyNode::Internal { children, .. }) = chunk_store.get(&hash) {
-                for c in children {
-                    if !chunk_store.has_chunk(&c.hash) {
-                        queue.push(c.hash);
-                    }
-                }
-            }
-        }
-
-        let diff = diff_roots(local_root, Some(remote_root), &chunk_store);
-        let to_import = if local_root.is_some() {
-            diff.added_or_updated.clone()
-        } else {
-            collect_all_entries(&remote_root, &chunk_store)
-        };
-
-        let mut store = SqliteStore::open(&self.db_path())?;
-        let mut nodes_imported = 0usize;
-        for entry in &to_import {
-            store.upsert_tree_node(&TreeNode {
-                scope: entry.key.scope.clone(),
-                level: entry.key.level,
-                start_seq: entry.key.start_seq,
-                span: entry.span,
-                summary: entry.summary.clone(),
-                char_len: entry.summary.chars().count(),
-                updated_at: entry.updated_at.clone(),
-            })?;
-            nodes_imported += 1;
-        }
-        recompute_tree_measures(&mut store)?;
-        chunk_store.write_head(&remote_root)?;
-        store.upsert_prolly_head("global", remote_hex, &Utc::now().to_rfc3339())?;
-
-        Ok(json!({
-            "pulled": true,
-            "root_hash": remote_hex,
-            "chunks_fetched": chunks_fetched,
-            "bytes_transferred": bytes_transferred,
-            "chunks_skipped": diff.chunks_skipped,
-            "nodes_imported": nodes_imported,
-        }))
-    }
-
-    // --- Phase 1: Rete-style push invariants ---
-
     pub fn check_invariants(
         &self,
         path: Option<&str>,
@@ -786,62 +377,4 @@ impl VaultEngine {
         let activation = compute_activation(&store)?;
         check_invariants(&store, path, symbols, scope, max_tokens, &activation)
     }
-
-    // --- Phase 3: Weiser-style causal session slicing ---
-
-    pub fn slice_session(
-        &self,
-        session_id: &str,
-        target: &str,
-        max_tokens: u32,
-        max_hops: usize,
-    ) -> Result<SessionSlice> {
-        let store = SqliteStore::open(&self.db_path())?;
-        let (_, _, body) = store
-            .get_note_body(session_id)?
-            .ok_or_else(|| anyhow::anyhow!("unknown session/note id: {session_id}"))?;
-        let canon = store.load_canonicalizer()?;
-        Ok(slice_session_text(
-            session_id,
-            &body,
-            target,
-            max_tokens,
-            max_hops,
-            &canon,
-        ))
-    }
-}
-
-/// Minimal zero-dependency HTTP/1.0 GET helper for localhost/LAN Prolly sync
-/// (HTTP/1.0 forbids chunked transfer-encoding, so the raw body is always contiguous).
-async fn http_get_bytes(base_url: &str, path: &str) -> Result<Vec<u8>> {
-    let stripped = base_url
-        .trim_end_matches('/')
-        .strip_prefix("http://")
-        .ok_or_else(|| anyhow::anyhow!("only http:// peer URLs are supported: {base_url}"))?;
-    let (host_port, base_path) = match stripped.find('/') {
-        Some(i) => (&stripped[..i], &stripped[i..]),
-        None => (stripped, ""),
-    };
-    let full_path = format!("{base_path}{path}");
-    let mut stream = TcpStream::connect(host_port)
-        .await
-        .with_context(|| format!("connecting to peer {host_port}"))?;
-    let req = format!(
-        "GET {full_path} HTTP/1.0\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).await?;
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await?;
-
-    let split_pos = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| anyhow::anyhow!("malformed HTTP response from {host_port}{full_path}"))?;
-    let headers = String::from_utf8_lossy(&buf[..split_pos]);
-    let status_line = headers.lines().next().unwrap_or("");
-    if !status_line.contains(" 200 ") {
-        anyhow::bail!("HTTP error from {host_port}{full_path}: {status_line}");
-    }
-    Ok(buf[split_pos + 4..].to_vec())
 }

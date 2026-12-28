@@ -39,8 +39,8 @@ impl Activation {
     }
 }
 
-/// Compute base-level + 1-hop spreading activation from the access log,
-/// Obsidian wikilinks, and shared ATMS assumptions.
+/// Compute base-level + 1-hop spreading activation from the access log and
+/// bidirectional Obsidian wikilinks (`note_links`).
 pub fn compute_activation(store: &SqliteStore) -> Result<Activation> {
     let now = Utc::now().timestamp();
     let log = store.all_access_log()?;
@@ -57,45 +57,13 @@ pub fn compute_activation(store: &SqliteStore) -> Result<Activation> {
         base.insert(id.clone(), base_level(times, now));
     }
 
-    // Neighborhood: wikilinks (bidirectional) + shared canonical assumptions + alias e-classes.
-    let canon = store.load_canonicalizer()?;
+    // Neighborhood: bidirectional Obsidian wikilinks only.
     let links = store.links_map()?;
-    let justifications = store.justifications_map()?;
     let mut neighbors: HashMap<String, HashSet<String>> = HashMap::new();
     for (from, tos) in links {
         for to in tos {
             neighbors.entry(from.clone()).or_default().insert(to.clone());
             neighbors.entry(to).or_default().insert(from.clone());
-        }
-    }
-    // Add bidirectional spreading-activation edges across alias e-classes.
-    let active_ids: Vec<String> = base.keys().cloned().collect();
-    for id in &active_ids {
-        let members = canon.members(id);
-        for m in members {
-            if &m != id {
-                neighbors.entry(id.clone()).or_default().insert(m.clone());
-                neighbors.entry(m).or_default().insert(id.clone());
-            }
-        }
-    }
-    let mut by_assumption: HashMap<String, Vec<String>> = HashMap::new();
-    for (fact, assumption, _) in &justifications {
-        by_assumption
-            .entry(canon.canonical(assumption))
-            .or_default()
-            .push(fact.clone());
-    }
-    for facts in by_assumption.values() {
-        if facts.len() <= 1 || facts.len() > 64 {
-            continue;
-        }
-        for a in facts {
-            for b in facts {
-                if a != b {
-                    neighbors.entry(a.clone()).or_default().insert(b.clone());
-                }
-            }
         }
     }
 

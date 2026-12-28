@@ -10,7 +10,10 @@ use memvault::vault::VaultEngine;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "memvault", about = "Obsidian + Tantivy + SQLite FTS5 + Datalog + Temporal Zoom Tree AI memory workbench")]
+#[command(
+    name = "memvault",
+    about = "Obsidian + Tantivy + SQLite FTS5 local-first AI memory workbench"
+)]
 struct Cli {
     /// Path to the Obsidian vault directory
     #[arg(long, env = "MEMVAULT_DIR", default_value = ".")]
@@ -22,12 +25,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize vault folders (raw/sessions, lessons, _assumptions, _views, .mem)
+    /// Initialize vault folders (raw/sessions, lessons, _views, _feedback, .mem)
     Init,
-    /// Rebuild Tantivy, SQLite FTS5, Datalog semantic + tree views, and Obsidian _views/
+    /// Rebuild Tantivy, SQLite FTS5, recursive CTE views, and Obsidian _views/
     Rebuild,
-    /// Search lessons or raw sessions
+    /// Search lessons and raw sessions (empty query returns recent items)
     Search {
+        #[arg(default_value = "")]
         query: String,
         #[arg(long)]
         tier: Option<String>,
@@ -40,17 +44,24 @@ enum Commands {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
-    /// Read a single note by ID
-    Get { id: String },
-    /// Inspect a semantic Datalog view (active|superseded|ungrounded|conflicts|project|assumptions|live)
+    /// Read a note by ID (auto-records ACT-R access; optionally slices a session with --target)
+    Get {
+        id: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        max_tokens: Option<u32>,
+    },
+    /// Inspect a materialized view (active|superseded|ungrounded|conflicts|project)
     Views {
         #[arg(long, default_value = "active")]
         kind: String,
         #[arg(long)]
         project: Option<String>,
     },
-    /// Record an atomic distilled lesson and refresh views
-    AddLesson {
+    /// Save an atomic distilled lesson and run silent triage
+    #[command(alias = "add-lesson")]
+    Remember {
         #[arg(long)]
         id: String,
         #[arg(long)]
@@ -59,13 +70,10 @@ enum Commands {
         project: Option<String>,
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
-        /// Concept/tag aliases merged by the e-graph canonicalizer
-        #[arg(long = "alias", alias = "aliases", value_delimiter = ',')]
-        aliases: Vec<String>,
-        /// File paths or globs that trigger this invariant on edit
+        /// File paths or globs that trigger this invariant in check-invariants
         #[arg(long = "path", alias = "paths", value_delimiter = ',')]
         paths: Vec<String>,
-        /// Code symbols that trigger this invariant on edit
+        /// Code symbols that trigger this invariant in check-invariants
         #[arg(long = "symbol", alias = "symbols", value_delimiter = ',')]
         symbols: Vec<String>,
         #[arg(long, value_delimiter = ',')]
@@ -74,13 +82,10 @@ enum Commands {
         supersedes: Vec<String>,
         #[arg(long, value_delimiter = ',')]
         contradicts: Vec<String>,
-        /// Assumption IDs this lesson depends on (ATMS justifications)
-        #[arg(long, value_delimiter = ',')]
-        assumptions: Vec<String>,
         #[arg(long)]
         body: String,
     },
-    /// Archive a full raw session transcript (with optional leaf summary) and refresh indexes
+    /// Archive a full raw session transcript (with optional summary) and refresh indexes
     LogSession {
         #[arg(long)]
         id: String,
@@ -95,75 +100,25 @@ enum Commands {
         #[arg(long)]
         body: String,
     },
-    /// Render the chronological UniiChat-style zoom tree frontier
-    Timeline {
-        #[arg(long, default_value = "global")]
-        scope: String,
-        #[arg(long, default_value_t = 8)]
-        recent_leaves: u32,
-        #[arg(long)]
-        max_chars: Option<usize>,
-    },
-    /// Zoom into a timeline node (span>1 -> two children; span==1 -> raw transcript + derived lessons)
-    Zoom {
-        #[arg(long, default_value = "global")]
-        scope: String,
-        #[arg(long)]
-        start_seq: u32,
-        #[arg(long, default_value_t = 1)]
-        span: u32,
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-        /// Max characters to return (0 = unbounded full transcript)
-        #[arg(long, default_value_t = 16000)]
-        limit: usize,
-        /// Optional path/symbol target to run causal slicing when span == 1
-        #[arg(long)]
-        filter_path: Option<String>,
-    },
-    /// Write a leaf (level=0) or merged (level>=1) summary node into the temporal tree
-    PutNode {
-        #[arg(long)]
-        scope: String,
-        #[arg(long)]
-        level: u32,
-        #[arg(long)]
-        start_seq: u32,
-        #[arg(long)]
-        summary: String,
-    },
-    /// List Datalog-computed uncompacted leaves and ready-to-merge sibling pairs
-    PendingCompactions {
-        #[arg(long)]
-        scope: Option<String>,
-    },
-    /// Deterministic monoidal budget zoom: fit the best context for a scope into N tokens
-    ZoomBudget {
-        #[arg(long, default_value = "global")]
-        scope: String,
-        #[arg(long, default_value = "")]
-        query: String,
-        #[arg(long, default_value_t = 2000)]
-        max_tokens: u32,
-    },
-    /// Retract an assumption and cascade staleness through ATMS + reaching definitions
-    RetractAssumption {
-        id: String,
-        #[arg(long, default_value = "retracted by user")]
-        reason: String,
-    },
-    /// Explain a fact's ATMS justification chain, kill edges, and conflicts
-    ExplainFact { id: String },
-    /// Record item IDs accessed by an agent to reinforce ACT-R activation
-    RecordAccess {
-        #[arg(required = true)]
-        ids: Vec<String>,
-    },
     /// Import Claude Code JSONL transcripts (file or directory) into raw/sessions/
     ImportClaude {
         path: PathBuf,
         #[arg(long)]
         project: Option<String>,
+    },
+    /// Passive push-memory check: return active invariants matching a file path or symbol
+    CheckInvariants {
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long = "symbol")]
+        symbols: Vec<String>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long, default_value_t = 400)]
+        max_tokens: u32,
+        /// Output format: json | hook
+        #[arg(long, default_value = "json")]
+        format: String,
     },
     /// Leave a feedback/issue breadcrumb, or read recent ones with --list
     Feedback {
@@ -182,57 +137,12 @@ enum Commands {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// Snapshot, diff, or pull the BLAKE3 Prolly tree across peers
-    SyncTree {
-        #[command(subcommand)]
-        action: SyncTreeAction,
-    },
-    /// Push-memory check: return ATMS-live invariants matching a file path or symbol
-    CheckInvariants {
-        #[arg(long)]
-        path: Option<String>,
-        #[arg(long = "symbol")]
-        symbols: Vec<String>,
-        #[arg(long)]
-        scope: Option<String>,
-        #[arg(long, default_value_t = 400)]
-        max_tokens: u32,
-        /// Output format: json | hook
-        #[arg(long, default_value = "json")]
-        format: String,
-    },
-    /// Compute a backward causal slice of an archived session transcript
-    SliceSession {
-        session_id: String,
-        #[arg(long)]
-        target: String,
-        #[arg(long, default_value_t = 1200)]
-        max_tokens: u32,
-        #[arg(long, default_value_t = 2)]
-        max_hops: usize,
-    },
-    /// Run JSON-RPC 2.0 MCP server over stdio
+    /// Run JSON-RPC 2.0 MCP server over stdio (5 tools)
     Mcp,
     /// Run HTTP API server
     Serve {
         #[arg(long, default_value = "127.0.0.1:7777")]
         bind: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum SyncTreeAction {
-    /// Build a BLAKE3 Prolly tree snapshot of tree_nodes and update .mem/prolly/HEAD
-    Snapshot,
-    /// Compute the Merkle diff between local HEAD and a remote root hash
-    Diff {
-        #[arg(long)]
-        remote_root: String,
-    },
-    /// Pull missing Prolly chunks from a peer HTTP server and import changed tree nodes
-    Pull {
-        #[arg(long)]
-        url: String,
     },
 }
 
@@ -273,26 +183,28 @@ async fn main() -> Result<()> {
             })?;
             println!("{}", serde_json::to_string_pretty(&hits)?);
         }
-        Commands::Get { id } => {
-            let note = engine.get_note(&id)?;
+        Commands::Get {
+            id,
+            target,
+            max_tokens,
+        } => {
+            let note = engine.get_note(&id, target.as_deref(), max_tokens)?;
             println!("{}", serde_json::to_string_pretty(&note)?);
         }
         Commands::Views { kind, project } => {
             let rows = engine.list_view(&kind, project.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&rows)?);
         }
-        Commands::AddLesson {
+        Commands::Remember {
             id,
             title,
             project,
             tags,
-            aliases,
             paths,
             symbols,
             sources,
             supersedes,
             contradicts,
-            assumptions,
             body,
         } => {
             let out = engine.record_lesson(
@@ -300,24 +212,25 @@ async fn main() -> Result<()> {
                 &title,
                 project.as_deref(),
                 &tags,
-                &aliases,
                 &paths,
                 &symbols,
                 &sources,
                 &supersedes,
                 &contradicts,
-                &assumptions,
                 &body,
             )?;
             if out.possible_supersedes.is_empty() && out.possible_conflicts.is_empty() {
                 println!("Saved lesson to {}", out.path.display());
             } else {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
-                    "id": out.id,
-                    "saved": out.path.display().to_string(),
-                    "possible_supersedes": out.possible_supersedes,
-                    "possible_conflicts": out.possible_conflicts,
-                }))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "id": out.id,
+                        "saved": out.path.display().to_string(),
+                        "possible_supersedes": out.possible_supersedes,
+                        "possible_conflicts": out.possible_conflicts,
+                    }))?
+                );
             }
         }
         Commands::LogSession {
@@ -338,68 +251,31 @@ async fn main() -> Result<()> {
             )?;
             println!("Archived session to {}", path.display());
         }
-        Commands::Timeline {
-            scope,
-            recent_leaves,
-            max_chars,
-        } => {
-            let entries = engine.timeline(&scope, recent_leaves, max_chars)?;
-            println!("{}", serde_json::to_string_pretty(&entries)?);
-        }
-        Commands::Zoom {
-            scope,
-            start_seq,
-            span,
-            offset,
-            limit,
-            filter_path,
-        } => {
-            let res = engine.zoom_filtered(
-                &scope,
-                start_seq,
-                span,
-                offset,
-                limit,
-                filter_path.as_deref(),
-            )?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
-        }
-        Commands::PutNode {
-            scope,
-            level,
-            start_seq,
-            summary,
-        } => {
-            let node = engine.put_tree_node(&scope, level, start_seq, &summary)?;
-            println!("{}", serde_json::to_string_pretty(&node)?);
-        }
-        Commands::PendingCompactions { scope } => {
-            let pending = engine.pending_compactions(scope.as_deref())?;
-            println!("{}", serde_json::to_string_pretty(&pending)?);
-        }
-        Commands::ZoomBudget {
-            scope,
-            query,
-            max_tokens,
-        } => {
-            let res = engine.zoom_to_budget(&scope, &query, max_tokens)?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
-        }
-        Commands::RetractAssumption { id, reason } => {
-            let res = engine.retract_assumption(&id, &reason)?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
-        }
-        Commands::ExplainFact { id } => {
-            let res = engine.explain_fact(&id)?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
-        }
-        Commands::RecordAccess { ids } => {
-            let n = engine.record_access(&ids)?;
-            println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "recorded": n }))?);
-        }
         Commands::ImportClaude { path, project } => {
             let ids = import_claude_jsonl(&engine, &path, project.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&ids)?);
+        }
+        Commands::CheckInvariants {
+            path,
+            symbols,
+            scope,
+            max_tokens,
+            format,
+        } => {
+            let res = engine.check_invariants(
+                path.as_deref(),
+                &symbols,
+                scope.as_deref(),
+                max_tokens,
+            )?;
+            if format == "hook" {
+                let hook = format_hook_output(&res);
+                if hook.as_object().is_some_and(|m| !m.is_empty()) {
+                    println!("{}", serde_json::to_string(&hook)?);
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
         }
         Commands::Feedback {
             message,
@@ -427,51 +303,6 @@ async fn main() -> Result<()> {
                     }))?
                 );
             }
-        }
-        Commands::SyncTree { action } => match action {
-            SyncTreeAction::Snapshot => {
-                let res = engine.prolly_snapshot()?;
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            }
-            SyncTreeAction::Diff { remote_root } => {
-                let res = engine.prolly_diff(&remote_root)?;
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            }
-            SyncTreeAction::Pull { url } => {
-                let res = engine.prolly_pull_from_peer(&url).await?;
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            }
-        },
-        Commands::CheckInvariants {
-            path,
-            symbols,
-            scope,
-            max_tokens,
-            format,
-        } => {
-            let res = engine.check_invariants(
-                path.as_deref(),
-                &symbols,
-                scope.as_deref(),
-                max_tokens,
-            )?;
-            if format == "hook" {
-                let hook = format_hook_output(&res);
-                if hook.as_object().is_some_and(|m| !m.is_empty()) {
-                    println!("{}", serde_json::to_string(&hook)?);
-                }
-            } else {
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            }
-        }
-        Commands::SliceSession {
-            session_id,
-            target,
-            max_tokens,
-            max_hops,
-        } => {
-            let res = engine.slice_session(&session_id, &target, max_tokens, max_hops)?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Mcp => {
             mcp::run_stdio_server(&engine)?;

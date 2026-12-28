@@ -4,7 +4,6 @@ use crate::vault::VaultEngine;
 use anyhow::Result;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::body::Bytes;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -13,6 +12,7 @@ use std::sync::Arc;
 
 #[derive(Deserialize)]
 struct SearchParams {
+    #[serde(default)]
     q: String,
     tier: Option<String>,
     project: Option<String>,
@@ -22,38 +22,14 @@ struct SearchParams {
 }
 
 #[derive(Deserialize)]
+struct GetNoteParams {
+    target: Option<String>,
+    max_tokens: Option<u32>,
+}
+
+#[derive(Deserialize)]
 struct ViewParams {
     project: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct TimelineParams {
-    scope: Option<String>,
-    recent_leaves: Option<u32>,
-    max_chars: Option<usize>,
-}
-
-#[derive(Deserialize)]
-struct ZoomParams {
-    scope: Option<String>,
-    start_seq: u32,
-    span: u32,
-    offset: Option<usize>,
-    limit: Option<usize>,
-    filter_path: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct PendingParams {
-    scope: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct PutNodeReq {
-    scope: String,
-    level: u32,
-    start_seq: u32,
-    summary: String,
 }
 
 #[derive(Deserialize)]
@@ -64,8 +40,6 @@ struct RecordLessonReq {
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
-    aliases: Vec<String>,
-    #[serde(default)]
     paths: Vec<String>,
     #[serde(default)]
     symbols: Vec<String>,
@@ -75,8 +49,6 @@ struct RecordLessonReq {
     supersedes: Vec<String>,
     #[serde(default)]
     contradicts: Vec<String>,
-    #[serde(default)]
-    assumptions: Vec<String>,
     body: String,
 }
 
@@ -89,6 +61,15 @@ struct ArchiveSessionReq {
     #[serde(default)]
     tags: Vec<String>,
     body: String,
+}
+
+#[derive(Deserialize)]
+struct InvariantsCheckReq {
+    path: Option<String>,
+    #[serde(default)]
+    symbols: Vec<String>,
+    scope: Option<String>,
+    max_tokens: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -105,45 +86,6 @@ struct FeedbackParams {
     limit: Option<usize>,
 }
 
-#[derive(Deserialize)]
-struct ZoomBudgetReq {
-    scope: Option<String>,
-    query: Option<String>,
-    max_tokens: Option<u32>,
-}
-
-#[derive(Deserialize)]
-struct RetractReq {
-    assumption_id: String,
-    reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct RecordAccessReq {
-    item_ids: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct SyncDiffReq {
-    remote_root: String,
-}
-
-#[derive(Deserialize)]
-struct InvariantsCheckReq {
-    path: Option<String>,
-    #[serde(default)]
-    symbols: Vec<String>,
-    scope: Option<String>,
-    max_tokens: Option<u32>,
-}
-
-#[derive(Deserialize)]
-struct SliceSessionReq {
-    target: String,
-    max_tokens: Option<u32>,
-    max_hops: Option<usize>,
-}
-
 pub async fn serve(engine: VaultEngine, bind: &str) -> Result<()> {
     let state = Arc::new(engine);
     let app = Router::new()
@@ -154,20 +96,8 @@ pub async fn serve(engine: VaultEngine, bind: &str) -> Result<()> {
         .route("/views/:kind", get(handle_view))
         .route("/lessons", post(handle_record_lesson))
         .route("/sessions", post(handle_archive_session))
-        .route("/timeline", get(handle_timeline))
-        .route("/zoom", get(handle_zoom))
-        .route("/tree-nodes", post(handle_put_node))
-        .route("/pending-compactions", get(handle_pending))
-        .route("/feedback", post(handle_post_feedback).get(handle_get_feedback))
-        .route("/zoom-budget", post(handle_zoom_budget))
-        .route("/retract-assumption", post(handle_retract_assumption))
-        .route("/explain/:id", get(handle_explain_fact))
-        .route("/record-access", post(handle_record_access))
-        .route("/sync/head", get(sync_head))
-        .route("/sync/chunks/:hash", get(sync_get_chunk).put(sync_put_chunk))
-        .route("/sync/diff", post(sync_diff))
         .route("/invariants/check", post(handle_check_invariants))
-        .route("/sessions/:id/slice", post(handle_slice_session))
+        .route("/feedback", post(handle_post_feedback).get(handle_get_feedback))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -177,7 +107,9 @@ pub async fn serve(engine: VaultEngine, bind: &str) -> Result<()> {
 }
 
 async fn handle_rebuild(State(engine): State<Arc<VaultEngine>>) -> Result<Json<Value>, StatusCode> {
-    let stats = engine.rebuild().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let stats = engine
+        .rebuild()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!(stats)))
 }
 
@@ -206,8 +138,12 @@ async fn handle_search(
 async fn handle_get_note(
     State(engine): State<Arc<VaultEngine>>,
     Path(id): Path<String>,
+    Query(p): Query<GetNoteParams>,
 ) -> Result<Json<Value>, StatusCode> {
-    match engine.get_note(&id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
+    match engine
+        .get_note(&id, p.target.as_deref(), p.max_tokens)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
         Some(note) => Ok(Json(note)),
         None => Err(StatusCode::NOT_FOUND),
     }
@@ -234,13 +170,11 @@ async fn handle_record_lesson(
             &req.title,
             req.project.as_deref(),
             &req.tags,
-            &req.aliases,
             &req.paths,
             &req.symbols,
             &req.sources,
             &req.supersedes,
             &req.contradicts,
-            &req.assumptions,
             &req.body,
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -269,53 +203,21 @@ async fn handle_archive_session(
     Ok(Json(json!({ "saved": path.display().to_string() })))
 }
 
-async fn handle_timeline(
+async fn handle_check_invariants(
     State(engine): State<Arc<VaultEngine>>,
-    Query(p): Query<TimelineParams>,
+    Json(req): Json<InvariantsCheckReq>,
 ) -> Result<Json<Value>, StatusCode> {
-    let scope = p.scope.as_deref().unwrap_or("global");
-    let entries = engine
-        .timeline(scope, p.recent_leaves.unwrap_or(8), p.max_chars)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(json!({ "scope": scope, "entries": entries })))
-}
-
-async fn handle_zoom(
-    State(engine): State<Arc<VaultEngine>>,
-    Query(p): Query<ZoomParams>,
-) -> Result<Json<Value>, StatusCode> {
-    let scope = p.scope.as_deref().unwrap_or("global");
     let res = engine
-        .zoom_filtered(
-            scope,
-            p.start_seq,
-            p.span,
-            p.offset.unwrap_or(0),
-            p.limit.unwrap_or(16000),
-            p.filter_path.as_deref(),
+        .check_invariants(
+            req.path.as_deref(),
+            &req.symbols,
+            req.scope.as_deref(),
+            req.max_tokens.unwrap_or(400),
         )
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok(Json(res))
-}
-
-async fn handle_put_node(
-    State(engine): State<Arc<VaultEngine>>,
-    Json(req): Json<PutNodeReq>,
-) -> Result<Json<Value>, StatusCode> {
-    let node = engine
-        .put_tree_node(&req.scope, req.level, req.start_seq, &req.summary)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok(Json(json!({ "node": node })))
-}
-
-async fn handle_pending(
-    State(engine): State<Arc<VaultEngine>>,
-    Query(p): Query<PendingParams>,
-) -> Result<Json<Value>, StatusCode> {
-    let pending = engine
-        .pending_compactions(p.scope.as_deref())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(json!({ "pending": pending })))
+    Ok(Json(
+        serde_json::to_value(res).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
 }
 
 async fn handle_post_feedback(
@@ -336,7 +238,9 @@ async fn handle_post_feedback(
     let path = engine
         .leave_feedback(&entry)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(json!({ "saved": path.display().to_string(), "entry": entry })))
+    Ok(Json(
+        json!({ "saved": path.display().to_string(), "entry": entry }),
+    ))
 }
 
 async fn handle_get_feedback(
@@ -347,121 +251,4 @@ async fn handle_get_feedback(
         .read_feedback(p.limit)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({ "entries": entries })))
-}
-
-async fn handle_zoom_budget(
-    State(engine): State<Arc<VaultEngine>>,
-    Json(req): Json<ZoomBudgetReq>,
-) -> Result<Json<Value>, StatusCode> {
-    let res = engine
-        .zoom_to_budget(
-            req.scope.as_deref().unwrap_or("global"),
-            req.query.as_deref().unwrap_or(""),
-            req.max_tokens.unwrap_or(2000),
-        )
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok(Json(res))
-}
-
-async fn handle_retract_assumption(
-    State(engine): State<Arc<VaultEngine>>,
-    Json(req): Json<RetractReq>,
-) -> Result<Json<Value>, StatusCode> {
-    let res = engine
-        .retract_assumption(
-            &req.assumption_id,
-            req.reason.as_deref().unwrap_or("retracted via HTTP"),
-        )
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok(Json(res))
-}
-
-async fn handle_explain_fact(
-    State(engine): State<Arc<VaultEngine>>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, StatusCode> {
-    let res = engine.explain_fact(&id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(res))
-}
-
-async fn handle_record_access(
-    State(engine): State<Arc<VaultEngine>>,
-    Json(req): Json<RecordAccessReq>,
-) -> Result<Json<Value>, StatusCode> {
-    let n = engine
-        .record_access(&req.item_ids)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(json!({ "recorded": n })))
-}
-
-async fn sync_head(State(engine): State<Arc<VaultEngine>>) -> Result<Json<Value>, StatusCode> {
-    let head = engine
-        .prolly_head()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(json!({ "root_hash": head })))
-}
-
-async fn sync_get_chunk(
-    State(engine): State<Arc<VaultEngine>>,
-    Path(hash): Path<String>,
-) -> Result<Bytes, StatusCode> {
-    match engine
-        .prolly_get_chunk(&hash)
-        .map_err(|_| StatusCode::BAD_REQUEST)?
-    {
-        Some(bytes) => Ok(Bytes::from(bytes)),
-        None => Err(StatusCode::NOT_FOUND),
-    }
-}
-
-async fn sync_put_chunk(
-    State(engine): State<Arc<VaultEngine>>,
-    Path(hash): Path<String>,
-    body: Bytes,
-) -> Result<Json<Value>, StatusCode> {
-    let stored = engine
-        .prolly_put_chunk_checked(&hash, &body)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok(Json(json!({ "hash": stored })))
-}
-
-async fn sync_diff(
-    State(engine): State<Arc<VaultEngine>>,
-    Json(req): Json<SyncDiffReq>,
-) -> Result<Json<Value>, StatusCode> {
-    let diff = engine
-        .prolly_diff(&req.remote_root)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok(Json(diff))
-}
-
-async fn handle_check_invariants(
-    State(engine): State<Arc<VaultEngine>>,
-    Json(req): Json<InvariantsCheckReq>,
-) -> Result<Json<Value>, StatusCode> {
-    let res = engine
-        .check_invariants(
-            req.path.as_deref(),
-            &req.symbols,
-            req.scope.as_deref(),
-            req.max_tokens.unwrap_or(400),
-        )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(serde_json::to_value(res).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?))
-}
-
-async fn handle_slice_session(
-    State(engine): State<Arc<VaultEngine>>,
-    Path(id): Path<String>,
-    Json(req): Json<SliceSessionReq>,
-) -> Result<Json<Value>, StatusCode> {
-    let res = engine
-        .slice_session(
-            &id,
-            &req.target,
-            req.max_tokens.unwrap_or(1200),
-            req.max_hops.unwrap_or(2),
-        )
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    Ok(Json(serde_json::to_value(res).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?))
 }

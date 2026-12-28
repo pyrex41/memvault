@@ -82,7 +82,7 @@ pub fn parse_markdown_file(vault_root: &Path, abs_path: &Path) -> Result<ParsedN
         .unwrap_or("untitled")
         .to_string();
 
-    let id = fm.id.unwrap_or_else(|| stem.clone());
+    let id = fm.id.unwrap_or(stem);
     let tier = infer_tier(&rel_path, fm.tier.as_deref());
 
     let title = fm.title.unwrap_or_else(|| {
@@ -109,8 +109,6 @@ pub fn parse_markdown_file(vault_root: &Path, abs_path: &Path) -> Result<ParsedN
     let sources = fm.sources.into_iter().map(|s| normalize_ref(&s)).collect();
     let supersedes = fm.supersedes.into_iter().map(|s| normalize_ref(&s)).collect();
     let contradicts = fm.contradicts.into_iter().map(|s| normalize_ref(&s)).collect();
-    let assumptions = fm.assumptions.into_iter().map(|s| normalize_ref(&s)).collect();
-    let aliases = fm.aliases.into_iter().map(|s| normalize_ref(&s)).collect();
     let paths: Vec<String> = fm
         .paths
         .into_iter()
@@ -137,16 +135,8 @@ pub fn parse_markdown_file(vault_root: &Path, abs_path: &Path) -> Result<ParsedN
         sources,
         supersedes,
         contradicts,
-        assumptions,
-        aliases,
         paths,
         symbols,
-        scope: fm.scope,
-        statement: fm.statement,
-        status: fm.status,
-        valid_to: fm.valid_to,
-        retract_reason: fm.retract_reason,
-        tier_raw: fm.tier,
         wikilinks,
         updated_at,
         rel_path,

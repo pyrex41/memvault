@@ -1,12 +1,11 @@
-//! Phase 3: Weiser-style causal session slicing (`slice_session`).
+//! Weiser-style causal session slicing run automatically inside `get(id, target=...)`.
 //!
 //! Splits an archived session transcript into turn/block chunks, extracts
 //! mentioned file paths, code symbols, and error signatures, computes a
-//! backward causal closure from a target (`lesson_id`, `path`, or `symbol`),
-//! and packs selected chunks chronologically under `max_tokens`.
+//! per-seed backward causal closure from `target`, and packs selected chunks
+//! chronologically under `max_tokens`.
 
-use crate::egraph::Canonicalizer;
-use crate::tree::tokens_from_chars;
+use crate::model::tokens_from_chars;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -61,8 +60,7 @@ fn backtick_re() -> &'static Regex {
 fn ident_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\b([a-z][a-z0-9]*_[a-z0-9_]{2,}|[A-Z][a-z0-9]+[A-Z][a-zA-Z0-9]*)\b")
-            .unwrap()
+        Regex::new(r"\b([a-z][a-z0-9]*_[a-z0-9_]{2,}|[A-Z][a-z0-9]+[A-Z][a-zA-Z0-9]*)\b").unwrap()
     })
 }
 
@@ -72,6 +70,10 @@ fn error_re() -> &'static Regex {
         Regex::new(r"(?i)(error(?:\[[A-Z0-9]+\])?:\s*[^\n]{4,60}|panic(?:ked)?[^\n]{0,60}|SQLITE_[A-Z_]+|E[0-9]{4})")
             .unwrap()
     })
+}
+
+fn norm_sym(s: &str) -> String {
+    s.trim().to_lowercase()
 }
 
 fn split_chunks(body: &str) -> Vec<String> {
@@ -95,7 +97,6 @@ fn split_chunks(body: &str) -> Vec<String> {
             chunks.push(text);
         }
     }
-    // Fallback for plain transcripts without Markdown turn headings.
     if chunks.len() <= 1 {
         let paras: Vec<String> = body
             .split("\n\n")
@@ -109,7 +110,7 @@ fn split_chunks(body: &str) -> Vec<String> {
     chunks
 }
 
-fn extract_chunk(idx: usize, text: String, canon: &Canonicalizer) -> SessionChunk {
+fn extract_chunk(idx: usize, text: String) -> SessionChunk {
     let tokens = tokens_from_chars(text.chars().count());
     let mut paths = HashSet::new();
     for cap in path_re().captures_iter(&text) {
@@ -124,13 +125,13 @@ fn extract_chunk(idx: usize, text: String, canon: &Canonicalizer) -> SessionChun
         if let Some(m) = cap.get(1) {
             let s = m.as_str();
             if !s.contains('/') {
-                symbols.insert(canon.canonical(s));
+                symbols.insert(norm_sym(s));
             }
         }
     }
     for cap in ident_re().captures_iter(&text) {
         if let Some(m) = cap.get(1) {
-            symbols.insert(canon.canonical(m.as_str()));
+            symbols.insert(norm_sym(m.as_str()));
         }
     }
     let mut errors = HashSet::new();
@@ -149,23 +150,15 @@ fn extract_chunk(idx: usize, text: String, canon: &Canonicalizer) -> SessionChun
     }
 }
 
-fn chunk_matches_target(chunk: &SessionChunk, target_raw: &str, target_members: &[String]) -> bool {
+fn chunk_matches_target(chunk: &SessionChunk, target_raw: &str) -> bool {
     let t_low = target_raw.trim().replace('\\', "/").to_lowercase();
     let t_low = t_low.strip_prefix("./").unwrap_or(&t_low);
-    let body_low = chunk.text.to_lowercase();
-
-    if !t_low.is_empty() && body_low.contains(t_low) {
-        return true;
+    if t_low.is_empty() {
+        return false;
     }
-    if chunk.paths.contains(t_low) {
-        return true;
-    }
-    for m in target_members {
-        if !m.is_empty() && (chunk.symbols.contains(m) || body_low.contains(m)) {
-            return true;
-        }
-    }
-    false
+    chunk.text.to_lowercase().contains(t_low)
+        || chunk.paths.contains(t_low)
+        || chunk.symbols.contains(t_low)
 }
 
 /// Compute a backward Weiser-style causal slice of `session_body` targeting `target`.
@@ -175,33 +168,28 @@ pub fn slice_session_text(
     target: &str,
     max_tokens: u32,
     max_hops: usize,
-    canon: &Canonicalizer,
 ) -> SessionSlice {
     let raw_chunks = split_chunks(session_body);
     let chunks: Vec<SessionChunk> = raw_chunks
         .into_iter()
         .enumerate()
-        .map(|(i, text)| extract_chunk(i, text, canon))
+        .map(|(i, text)| extract_chunk(i, text))
         .collect();
 
     let total_chunks = chunks.len();
-    let mut target_members = canon.members(target);
-    let t_norm = target.trim().to_lowercase();
-    if !target_members.contains(&t_norm) {
-        target_members.push(t_norm);
-    }
 
     // Seed set S_0: chunks directly mentioning target.
     let mut hop_of: HashMap<usize, usize> = HashMap::new();
     let mut frontier: Vec<usize> = Vec::new();
     for c in &chunks {
-        if chunk_matches_target(c, target, &target_members) {
+        if chunk_matches_target(c, target) {
             hop_of.insert(c.idx, 0);
             frontier.push(c.idx);
         }
     }
 
-    // Backward closure S_{k+1}: earlier chunks sharing a path, symbol, or error with a specific seed in S_k.
+    // Backward closure S_{k+1}: earlier chunks sharing a path, symbol, or error
+    // with a specific frontier seed in S_k.
     for hop in 1..=max_hops {
         if frontier.is_empty() {
             break;
@@ -249,27 +237,18 @@ pub fn slice_session_text(
     let mut last_idx: Option<usize> = None;
 
     for (idx, hop) in &chosen {
-        if let Some(prev) = last_idx {
-            if *idx > prev + 1 {
-                let omitted = idx - prev - 1;
-                let marker = format!("[... {omitted} unrelated turn(s) omitted ...]");
-                segments.push(SlicedSegment {
-                    chunk_idx: None,
-                    hop: None,
-                    tokens: tokens_from_chars(marker.chars().count()),
-                    omitted_turns: omitted,
-                    text: marker.clone(),
-                });
-                assembled_parts.push(marker);
-            }
-        } else if *idx > 0 {
-            let omitted = *idx;
-            let marker = format!("[... {omitted} unrelated turn(s) omitted ...]");
+        let gap = match last_idx {
+            Some(prev) if *idx > prev + 1 => *idx - prev - 1,
+            None if *idx > 0 => *idx,
+            _ => 0,
+        };
+        if gap > 0 {
+            let marker = format!("[... {gap} unrelated turn(s) omitted ...]");
             segments.push(SlicedSegment {
                 chunk_idx: None,
                 hop: None,
                 tokens: tokens_from_chars(marker.chars().count()),
-                omitted_turns: omitted,
+                omitted_turns: gap,
                 text: marker.clone(),
             });
             assembled_parts.push(marker);
@@ -288,13 +267,13 @@ pub fn slice_session_text(
 
     if let Some(prev) = last_idx {
         if prev + 1 < total_chunks {
-            let omitted = total_chunks - prev - 1;
-            let marker = format!("[... {omitted} unrelated turn(s) omitted ...]");
+            let gap = total_chunks - prev - 1;
+            let marker = format!("[... {gap} unrelated turn(s) omitted ...]");
             segments.push(SlicedSegment {
                 chunk_idx: None,
                 hop: None,
                 tokens: tokens_from_chars(marker.chars().count()),
-                omitted_turns: omitted,
+                omitted_turns: gap,
                 text: marker.clone(),
             });
             assembled_parts.push(marker);
@@ -348,8 +327,7 @@ Did our fix in `enrich_hits` resolve the slow test?
 ### ASSISTANT
 Yes, `enrich_hits` now skips killed facts cleanly."#;
 
-        let canon = Canonicalizer::default();
-        let slice = slice_session_text("s-1", transcript, "enrich_hits", 1200, 2, &canon);
+        let slice = slice_session_text("s-1", transcript, "enrich_hits", 1200, 2);
 
         assert!(slice.assembled.contains("enrich_hits"));
         assert!(slice.assembled.contains("src/store.rs"));
@@ -377,14 +355,13 @@ Seed two references target_sym and `late_helper`.
 ### USER
 Final unrelated turn."#;
 
-        let canon = Canonicalizer::default();
-        let slice = slice_session_text("s-2", transcript, "target_sym", 1200, 2, &canon);
+        let slice = slice_session_text("s-2", transcript, "target_sym", 1200, 2);
 
         assert!(slice.assembled.contains("Seed one"));
         assert!(slice.assembled.contains("Seed two"));
         assert!(
             !slice.assembled.contains("should NOT be pulled backward"),
-            "unexpectedly pulled chunk after seed one via pooled max_seed_idx: {}",
+            "unexpectedly pulled chunk after seed one: {}",
             slice.assembled
         );
         assert_eq!(slice.selected_chunks, 2);

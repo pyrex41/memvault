@@ -42,7 +42,7 @@ impl FeedbackEntry {
     }
 
     fn clean(value: &str) -> String {
-        value.replace('\n', " ").replace('\r', " ")
+        value.replace(['\n', '\r'], " ")
     }
 
     fn render(&self) -> String {

@@ -1,13 +1,13 @@
-//! Phase 1: Rete-style push memory (`check-invariants`).
+//! Passive push memory (`check-invariants`).
 //!
-//! Matches edited file paths and symbols strictly against ATMS-live lessons
-//! carrying `paths:` globs or `symbols:` triggers, ranking by specificity and
-//! ACT-R activation within a tight token budget.
+//! Matches edited file paths and symbols strictly against active lessons
+//! (`mv_active_lessons`) carrying `paths:` globs or `symbols:` triggers,
+//! ranking by exact path > glob specificity > symbol > ACT-R activation
+//! within a tight token budget.
 
-use crate::egraph::Canonicalizer;
+use crate::model::tokens_from_chars;
 use crate::rank::Activation;
 use crate::store::SqliteStore;
-use crate::tree::tokens_from_chars;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -59,7 +59,6 @@ fn match_segments(pat: &[&str], txt: &[&str]) -> bool {
     match (pat.first(), txt.first()) {
         (None, None) => true,
         (Some(&"**"), _) => {
-            // `**` matches zero segments OR consumes one text segment and stays.
             match_segments(&pat[1..], txt)
                 || (!txt.is_empty() && match_segments(pat, &txt[1..]))
         }
@@ -92,7 +91,6 @@ fn is_glob(pattern: &str) -> bool {
     pattern.contains('*') || pattern.contains('?')
 }
 
-/// Higher specificity score wins among glob matches.
 fn glob_specificity(pattern: &str) -> usize {
     let segs = pattern.split('/').filter(|s| !s.is_empty()).count();
     let literals = pattern
@@ -102,19 +100,19 @@ fn glob_specificity(pattern: &str) -> usize {
     segs * 100 + literals
 }
 
-fn scope_matches(lesson_scope: &str, lesson_project: Option<&str>, filter: Option<&str>) -> bool {
+fn scope_matches(lesson_project: Option<&str>, filter: Option<&str>) -> bool {
     let Some(f) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
     let f_clean = f.strip_prefix("project:").unwrap_or(f);
-    lesson_scope == "global"
-        || lesson_scope == f
-        || lesson_scope == f_clean
-        || lesson_project == Some(f)
-        || lesson_project == Some(f_clean)
+    match lesson_project {
+        None => true,
+        Some(p) if p.is_empty() || p == "global" => true,
+        Some(p) => p == f || p == f_clean,
+    }
 }
 
-/// Match `(path, symbols, scope)` against strictly ATMS-live lessons and pack
+/// Match `(path, symbols, scope)` strictly against active lessons and pack
 /// top hits into `max_tokens`.
 pub fn check_invariants(
     store: &SqliteStore,
@@ -125,21 +123,19 @@ pub fn check_invariants(
     activation: &Activation,
 ) -> Result<InvariantsResult> {
     let norm_path = path.map(normalize_path).filter(|s| !s.is_empty());
-    let canon: Canonicalizer = store.load_canonicalizer()?;
-    let live_lessons = store.list_live_lessons_meta()?;
+    let active_lessons = store.list_active_lessons_meta()?;
 
-    let query_syms_canon: Vec<(String, String)> = symbols
+    let query_syms: Vec<String> = symbols
         .iter()
-        .map(|s| s.trim())
+        .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
-        .map(|s| (s.to_string(), canon.canonical(s)))
         .collect();
 
     // (priority_tier, specificity, activation, InvariantHit)
     let mut scored: Vec<(u8, usize, f32, InvariantHit)> = Vec::new();
 
-    for lesson in live_lessons {
-        if !scope_matches(&lesson.scope, lesson.project.as_deref(), scope) {
+    for lesson in active_lessons {
+        if !scope_matches(lesson.project.as_deref(), scope) {
             continue;
         }
         if lesson.paths.is_empty() && lesson.symbols.is_empty() {
@@ -176,18 +172,16 @@ pub fn check_invariants(
             }
         }
 
-        if !query_syms_canon.is_empty() && !lesson.symbols.is_empty() {
+        if !query_syms.is_empty() && !lesson.symbols.is_empty() {
             for lsym in &lesson.symbols {
-                let lc = canon.canonical(lsym);
-                for (raw_q, qc) in &query_syms_canon {
-                    if lc == *qc || lsym.eq_ignore_ascii_case(raw_q) {
-                        if best_tier < 1 {
-                            best_tier = 1;
-                            best_spec = lsym.len();
-                            match_kind = "symbol".into();
-                        }
-                        matched_on.push(format!("symbol:{lsym}"));
+                let lc = lsym.trim().to_lowercase();
+                if query_syms.iter().any(|q| q == &lc) {
+                    if best_tier < 1 {
+                        best_tier = 1;
+                        best_spec = lsym.len();
+                        match_kind = "symbol".into();
                     }
+                    matched_on.push(format!("symbol:{lsym}"));
                 }
             }
         }
@@ -221,7 +215,6 @@ pub fn check_invariants(
         ));
     }
 
-    // Rank: exact path > glob specificity > symbol match > ACT-R activation > id.
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
@@ -260,7 +253,7 @@ pub fn format_hook_output(result: &InvariantsResult) -> Value {
     }
     let mut lines = Vec::new();
     let target = result.path.as_deref().unwrap_or("current edit");
-    lines.push(format!("memvault live invariants for `{target}`:"));
+    lines.push(format!("memvault active invariants for `{target}`:"));
     for inv in &result.invariants {
         let on = inv.matched_on.join(", ");
         let body_one_line = inv.body.lines().next().unwrap_or("").trim();
@@ -291,7 +284,6 @@ pub fn format_hook_output(result: &InvariantsResult) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::datalog::evaluate_views;
     use crate::model::{NoteTier, ParsedNote};
     use std::path::{Path, PathBuf};
 
@@ -311,8 +303,7 @@ mod tests {
         id: &str,
         paths: Vec<&str>,
         symbols: Vec<&str>,
-        assumptions: Vec<&str>,
-        aliases: Vec<&str>,
+        supersedes: Vec<&str>,
     ) -> ParsedNote {
         ParsedNote {
             id: id.into(),
@@ -322,18 +313,10 @@ mod tests {
             summary: None,
             tags: vec![],
             sources: vec![],
-            supersedes: vec![],
+            supersedes: supersedes.into_iter().map(String::from).collect(),
             contradicts: vec![],
-            assumptions: assumptions.into_iter().map(String::from).collect(),
-            aliases: aliases.into_iter().map(String::from).collect(),
             paths: paths.into_iter().map(String::from).collect(),
             symbols: symbols.into_iter().map(String::from).collect(),
-            scope: Some("memvault".into()),
-            statement: None,
-            status: None,
-            valid_to: None,
-            retract_reason: None,
-            tier_raw: None,
             wikilinks: vec![],
             updated_at: "2026-12-27T12:00:00Z".into(),
             rel_path: format!("lessons/{id}.md"),
@@ -343,29 +326,21 @@ mod tests {
     }
 
     #[test]
-    fn check_invariants_filters_retracted_and_ranks_exact_over_glob_over_symbol() {
+    fn check_invariants_filters_superseded_and_ranks_exact_over_glob_over_symbol() {
         let mut store = SqliteStore::open(Path::new(":memory:")).unwrap();
         let notes = [
-            mk_lesson("glob-rule", vec!["src/*.rs"], vec![], vec![], vec![]),
-            mk_lesson("exact-rule", vec!["src/store.rs"], vec![], vec![], vec![]),
-            mk_lesson("sym-rule", vec![], vec!["enrich_hits"], vec![], vec![]),
-            mk_lesson(
-                "retracted-rule",
-                vec!["src/store.rs"],
-                vec![],
-                vec!["old-assum"],
-                vec![],
-            ),
+            mk_lesson("glob-rule", vec!["src/*.rs"], vec![], vec![]),
+            mk_lesson("exact-rule", vec!["src/store.rs"], vec![], vec![]),
+            mk_lesson("sym-rule", vec![], vec!["enrich_hits"], vec![]),
+            mk_lesson("old-rule", vec!["src/store.rs"], vec![], vec![]),
+            mk_lesson("newer-rule", vec![], vec![], vec!["old-rule"]),
         ];
-        let views = evaluate_views(&notes);
-        store.replace_semantic_all(&notes, &views).unwrap();
-        store.retract_assumption("old-assum", "obsolete").unwrap();
-        store.refresh_atms().unwrap();
+        store.replace_semantic_all(&notes).unwrap();
 
         let res = check_invariants(
             &store,
             Some("src/store.rs"),
-            &["enrich_hits".into()],
+            &["ENRICH_HITS".into()],
             Some("memvault"),
             400,
             &Activation::default(),
@@ -380,6 +355,6 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(ctx.contains("exact-rule"));
-        assert!(!ctx.contains("retracted-rule"));
+        assert!(!ctx.contains("old-rule"));
     }
 }
