@@ -110,6 +110,22 @@ pub fn parse_markdown_file(vault_root: &Path, abs_path: &Path) -> Result<ParsedN
     let supersedes = fm.supersedes.into_iter().map(|s| normalize_ref(&s)).collect();
     let contradicts = fm.contradicts.into_iter().map(|s| normalize_ref(&s)).collect();
     let assumptions = fm.assumptions.into_iter().map(|s| normalize_ref(&s)).collect();
+    let aliases = fm.aliases.into_iter().map(|s| normalize_ref(&s)).collect();
+    let paths: Vec<String> = fm
+        .paths
+        .into_iter()
+        .map(|s| {
+            let s = s.trim().replace('\\', "/");
+            s.strip_prefix("./").unwrap_or(&s).to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    let symbols: Vec<String> = fm
+        .symbols
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     Ok(ParsedNote {
         id,
@@ -122,8 +138,14 @@ pub fn parse_markdown_file(vault_root: &Path, abs_path: &Path) -> Result<ParsedN
         supersedes,
         contradicts,
         assumptions,
+        aliases,
+        paths,
+        symbols,
         scope: fm.scope,
         statement: fm.statement,
+        status: fm.status,
+        valid_to: fm.valid_to,
+        retract_reason: fm.retract_reason,
         tier_raw: fm.tier,
         wikilinks,
         updated_at,

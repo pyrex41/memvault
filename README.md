@@ -1,6 +1,6 @@
 # memvault
 
-**v0.2.0 — early software.** Expect rough edges. The Markdown is yours, and every index can be thrown away and rebuilt.
+**v0.4.0 — early software.** Expect rough edges. The Markdown is yours, and every index can be thrown away and rebuilt.
 
 memvault is a local-first memory workbench for AI agents, built on an Obsidian vault. Raw sessions are archived as Markdown and distilled into small, atomic lessons. Two search engines index the text, and a Datalog program works out which lessons are still true. A chronological zoom tree — inspired by UniiChat, without a hard byte cap — lets an agent pick up days or weeks of work without throwing the past away.
 
@@ -75,20 +75,26 @@ Add `.mem/` to your vault's `.gitignore` (or Syncthing's `.stignore`) so the Tan
 
 Every harness runs the same command — `memvault --vault <vault> mcp` — as a local stdio MCP server. Use absolute paths in config files; relative ones break when the agent starts in a different directory.
 
-MCP exposes eleven tools:
+MCP exposes seventeen tools:
 
 | Tool | What it does |
 | :--- | :--- |
 | `search_lessons` | Hybrid search over active lessons, filtered by Datalog views |
 | `search_sessions` | Search raw transcripts for exact symbols, errors, or provenance |
 | `get_note` | Read a full lesson or session by ID |
-| `record_lesson` | Write a distilled lesson and refresh the views |
+| `record_lesson` | Write a distilled lesson (with `aliases`, `paths`, `symbols`, and zero-LLM triage) and refresh views |
 | `archive_session` | Archive a raw session (with a leaf summary) and re-index |
 | `query_views` | Inspect `active`, `superseded`, `ungrounded`, `conflicts`, or `project` |
 | `timeline` | Chronological zoom-tree timeline, scoped by project or vault |
 | `zoom` | Expand a merged node into its children, or `span=1` for the raw transcript |
 | `put_tree_node` | Write a leaf or merged summary node |
 | `pending_compactions` | List sibling pairs ready to merge |
+| `zoom_budget` | Monoidal frontier expansion fitting the best context into `max_tokens` |
+| `retract_assumption` | Retract an assumption (persisted to `_assumptions/*.md`) and cascade staleness |
+| `explain_fact` | Show a fact's ATMS justification chain, kill edges, and active conflicts |
+| `record_access` | Record accessed item IDs to reinforce ACT-R base-level and spreading activation |
+| `check_invariants` | Return ATMS-live invariants matching an edited file path or symbol within a token budget |
+| `slice_session` | Backward causal slice of an archived session targeting a lesson, path, or symbol |
 | `leave_feedback` | Append a comment, issue, or frustration to `_feedback/usage-log.md` |
 
 ### The memory protocol
@@ -201,7 +207,7 @@ Edit Claude Desktop's MCP config — `~/Library/Application Support/Claude/claud
 }
 ```
 
-Restart Claude Desktop and check that all eleven tools show up in Cowork. Paste the [memory protocol](#the-memory-protocol) into your Cowork global or folder instructions. Because `record_lesson`, `archive_session`, and `put_tree_node` refresh the SQLite views and `_views/*.md` themselves, Cowork stays in sync without shell hooks.
+Restart Claude Desktop and check that all seventeen tools show up in Cowork. Paste the [memory protocol](#the-memory-protocol) into your Cowork global or folder instructions. Because `record_lesson`, `archive_session`, and `put_tree_node` refresh the SQLite views and `_views/*.md` themselves, Cowork stays in sync without shell hooks.
 
 ### Goose
 

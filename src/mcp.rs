@@ -67,7 +67,7 @@ fn handle_method(engine: &VaultEngine, method: &str, params: &Value) -> Result<V
         "initialize" => Ok(json!({
             "protocolVersion": "2024-11-05",
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "memvault", "version": "0.2.0" }
+            "serverInfo": { "name": "memvault", "version": "0.4.0" }
         })),
         "tools/list" => Ok(json!({
             "tools": [
@@ -117,6 +117,9 @@ fn handle_method(engine: &VaultEngine, method: &str, params: &Value) -> Result<V
                             "title": { "type": "string" },
                             "project": { "type": "string" },
                             "tags": { "type": "array", "items": { "type": "string" } },
+                            "aliases": { "type": "array", "items": { "type": "string" }, "description": "Concept/tag aliases merged by the e-graph canonicalizer" },
+                            "paths": { "type": "array", "items": { "type": "string" }, "description": "File paths or globs that trigger this invariant on edit" },
+                            "symbols": { "type": "array", "items": { "type": "string" }, "description": "Code symbol names that trigger this invariant on edit" },
                             "sources": { "type": "array", "items": { "type": "string" } },
                             "supersedes": { "type": "array", "items": { "type": "string" } },
                             "contradicts": { "type": "array", "items": { "type": "string" } },
@@ -176,7 +179,8 @@ fn handle_method(engine: &VaultEngine, method: &str, params: &Value) -> Result<V
                             "start_seq": { "type": "integer" },
                             "span": { "type": "integer" },
                             "offset": { "type": "integer" },
-                            "limit": { "type": "integer" }
+                            "limit": { "type": "integer" },
+                            "filter_path": { "type": "string", "description": "Optional path/symbol target to run causal slicing when span == 1" }
                         },
                         "required": ["start_seq", "span"]
                     }
@@ -250,6 +254,33 @@ fn handle_method(engine: &VaultEngine, method: &str, params: &Value) -> Result<V
                             "item_ids": { "type": "array", "items": { "type": "string" } }
                         },
                         "required": ["item_ids"]
+                    }
+                },
+                {
+                    "name": "check_invariants",
+                    "description": "Rete-style push memory: return ATMS-live lessons bound to the given file path or symbols within a token budget.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "symbols": { "type": "array", "items": { "type": "string" } },
+                            "scope": { "type": "string" },
+                            "max_tokens": { "type": "integer", "default": 400 }
+                        }
+                    }
+                },
+                {
+                    "name": "slice_session",
+                    "description": "Weiser-style backward causal slice of an archived session transcript targeting a lesson_id, path, or symbol within max_tokens.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "session_id": { "type": "string" },
+                            "target": { "type": "string" },
+                            "max_tokens": { "type": "integer", "default": 1200 },
+                            "max_hops": { "type": "integer", "default": 2 }
+                        },
+                        "required": ["session_id", "target"]
                     }
                 },
                 {
@@ -346,18 +377,29 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value
             let title = args.get("title").and_then(|v| v.as_str()).unwrap_or(id);
             let project = args.get("project").and_then(|v| v.as_str());
             let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
-            let path = engine.record_lesson(
+            let aliases = str_vec(args, "aliases");
+            let paths = str_vec(args, "paths");
+            let symbols = str_vec(args, "symbols");
+            let out = engine.record_lesson(
                 id,
                 title,
                 project,
-                &str_vec(&args, "tags"),
-                &str_vec(&args, "sources"),
-                &str_vec(&args, "supersedes"),
-                &str_vec(&args, "contradicts"),
-                &str_vec(&args, "assumptions"),
+                &str_vec(args, "tags"),
+                &aliases,
+                &paths,
+                &symbols,
+                &str_vec(args, "sources"),
+                &str_vec(args, "supersedes"),
+                &str_vec(args, "contradicts"),
+                &str_vec(args, "assumptions"),
                 body,
             )?;
-            Ok(json!({ "saved": path.display().to_string() }))
+            Ok(json!({
+                "id": out.id,
+                "saved": out.path.display().to_string(),
+                "possible_supersedes": out.possible_supersedes,
+                "possible_conflicts": out.possible_conflicts,
+            }))
         }
         "archive_session" => {
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("session");
@@ -394,7 +436,8 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value
             let span = args.get("span").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
             let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(16000) as usize;
-            engine.zoom(scope, start_seq, span, offset, limit)
+            let filter_path = args.get("filter_path").and_then(|v| v.as_str());
+            engine.zoom_filtered(scope, start_seq, span, offset, limit, filter_path)
         }
         "put_tree_node" => {
             let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("global");
@@ -434,6 +477,25 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value
             let ids = str_vec(args, "item_ids");
             let n = engine.record_access(&ids)?;
             Ok(json!({ "recorded": n }))
+        }
+        "check_invariants" => {
+            let path = args.get("path").and_then(|v| v.as_str());
+            let symbols = str_vec(args, "symbols");
+            let scope = args.get("scope").and_then(|v| v.as_str());
+            let max_tokens = args.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(400) as u32;
+            let res = engine.check_invariants(path, &symbols, scope, max_tokens)?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "slice_session" => {
+            let session_id = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+            let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            if session_id.is_empty() || target.is_empty() {
+                anyhow::bail!("slice_session requires session_id and target");
+            }
+            let max_tokens = args.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(1200) as u32;
+            let max_hops = args.get("max_hops").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+            let res = engine.slice_session(session_id, target, max_tokens, max_hops)?;
+            Ok(serde_json::to_value(res)?)
         }
         "leave_feedback" => {
             let message = args.get("message").and_then(|v| v.as_str()).unwrap_or("");

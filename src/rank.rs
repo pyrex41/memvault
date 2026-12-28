@@ -8,7 +8,7 @@ const RECENT_ACCESSES: usize = 20;
 const BASE_LEVEL_WEIGHT: f64 = 0.25;
 const SPREAD_WEIGHT: f64 = 0.35;
 
-/// ACT-R base-level activation: ln(sum(max(1, now - t)^(-d))) over recent accesses.
+/// ACT-R base-level activation: ln(1 + sum(max(1/60, dt_hours)^(-d))) over recent accesses.
 pub fn base_level(accesses: &[i64], now: i64) -> f64 {
     if accesses.is_empty() {
         return 0.0;
@@ -16,9 +16,12 @@ pub fn base_level(accesses: &[i64], now: i64) -> f64 {
     let recent = accesses.len().saturating_sub(RECENT_ACCESSES);
     let sum: f64 = accesses[recent..]
         .iter()
-        .map(|&t| ((now - t).max(1) as f64).powf(-DECAY))
+        .map(|&t| {
+            let dt_hours = ((now - t).max(1) as f64) / 3600.0;
+            dt_hours.max(1.0 / 60.0).powf(-DECAY)
+        })
         .sum();
-    sum.ln().max(0.0)
+    sum.ln_1p()
 }
 
 /// Maps item_id -> (base_level, 1-hop spreading_activation), plus combined boost.
@@ -54,7 +57,8 @@ pub fn compute_activation(store: &SqliteStore) -> Result<Activation> {
         base.insert(id.clone(), base_level(times, now));
     }
 
-    // Neighborhood: wikilinks (bidirectional) + shared assumptions.
+    // Neighborhood: wikilinks (bidirectional) + shared canonical assumptions + alias e-classes.
+    let canon = store.load_canonicalizer()?;
     let links = store.links_map()?;
     let justifications = store.justifications_map()?;
     let mut neighbors: HashMap<String, HashSet<String>> = HashMap::new();
@@ -64,9 +68,23 @@ pub fn compute_activation(store: &SqliteStore) -> Result<Activation> {
             neighbors.entry(to).or_default().insert(from.clone());
         }
     }
+    // Add bidirectional spreading-activation edges across alias e-classes.
+    let active_ids: Vec<String> = base.keys().cloned().collect();
+    for id in &active_ids {
+        let members = canon.members(id);
+        for m in members {
+            if &m != id {
+                neighbors.entry(id.clone()).or_default().insert(m.clone());
+                neighbors.entry(m).or_default().insert(id.clone());
+            }
+        }
+    }
     let mut by_assumption: HashMap<String, Vec<String>> = HashMap::new();
     for (fact, assumption, _) in &justifications {
-        by_assumption.entry(assumption.clone()).or_default().push(fact.clone());
+        by_assumption
+            .entry(canon.canonical(assumption))
+            .or_default()
+            .push(fact.clone());
     }
     for facts in by_assumption.values() {
         if facts.len() <= 1 || facts.len() > 64 {
@@ -111,7 +129,8 @@ mod tests {
         let old = base_level(&[now - 5_000], now);
         let recent = base_level(&[now - 10], now);
         let repeated = base_level(&[now - 20, now - 10, now - 5, now - 1], now);
-        assert!(recent >= old);
+        assert!(recent > 0.0);
+        assert!(recent > old);
         assert!(repeated > recent);
     }
 

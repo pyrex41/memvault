@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use memvault::feedback::FeedbackEntry;
 use memvault::http;
 use memvault::import::import_claude_jsonl;
+use memvault::invariants::format_hook_output;
 use memvault::mcp;
 use memvault::model::{NoteTier, SearchEngine, SearchQuery};
 use memvault::vault::VaultEngine;
@@ -58,6 +59,15 @@ enum Commands {
         project: Option<String>,
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
+        /// Concept/tag aliases merged by the e-graph canonicalizer
+        #[arg(long = "alias", alias = "aliases", value_delimiter = ',')]
+        aliases: Vec<String>,
+        /// File paths or globs that trigger this invariant on edit
+        #[arg(long = "path", alias = "paths", value_delimiter = ',')]
+        paths: Vec<String>,
+        /// Code symbols that trigger this invariant on edit
+        #[arg(long = "symbol", alias = "symbols", value_delimiter = ',')]
+        symbols: Vec<String>,
         #[arg(long, value_delimiter = ',')]
         sources: Vec<String>,
         #[arg(long, value_delimiter = ',')]
@@ -107,6 +117,9 @@ enum Commands {
         /// Max characters to return (0 = unbounded full transcript)
         #[arg(long, default_value_t = 16000)]
         limit: usize,
+        /// Optional path/symbol target to run causal slicing when span == 1
+        #[arg(long)]
+        filter_path: Option<String>,
     },
     /// Write a leaf (level=0) or merged (level>=1) summary node into the temporal tree
     PutNode {
@@ -169,12 +182,57 @@ enum Commands {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Snapshot, diff, or pull the BLAKE3 Prolly tree across peers
+    SyncTree {
+        #[command(subcommand)]
+        action: SyncTreeAction,
+    },
+    /// Push-memory check: return ATMS-live invariants matching a file path or symbol
+    CheckInvariants {
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long = "symbol")]
+        symbols: Vec<String>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long, default_value_t = 400)]
+        max_tokens: u32,
+        /// Output format: json | hook
+        #[arg(long, default_value = "json")]
+        format: String,
+    },
+    /// Compute a backward causal slice of an archived session transcript
+    SliceSession {
+        session_id: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long, default_value_t = 1200)]
+        max_tokens: u32,
+        #[arg(long, default_value_t = 2)]
+        max_hops: usize,
+    },
     /// Run JSON-RPC 2.0 MCP server over stdio
     Mcp,
     /// Run HTTP API server
     Serve {
         #[arg(long, default_value = "127.0.0.1:7777")]
         bind: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SyncTreeAction {
+    /// Build a BLAKE3 Prolly tree snapshot of tree_nodes and update .mem/prolly/HEAD
+    Snapshot,
+    /// Compute the Merkle diff between local HEAD and a remote root hash
+    Diff {
+        #[arg(long)]
+        remote_root: String,
+    },
+    /// Pull missing Prolly chunks from a peer HTTP server and import changed tree nodes
+    Pull {
+        #[arg(long)]
+        url: String,
     },
 }
 
@@ -228,24 +286,39 @@ async fn main() -> Result<()> {
             title,
             project,
             tags,
+            aliases,
+            paths,
+            symbols,
             sources,
             supersedes,
             contradicts,
             assumptions,
             body,
         } => {
-            let path = engine.record_lesson(
+            let out = engine.record_lesson(
                 &id,
                 &title,
                 project.as_deref(),
                 &tags,
+                &aliases,
+                &paths,
+                &symbols,
                 &sources,
                 &supersedes,
                 &contradicts,
                 &assumptions,
                 &body,
             )?;
-            println!("Saved lesson to {}", path.display());
+            if out.possible_supersedes.is_empty() && out.possible_conflicts.is_empty() {
+                println!("Saved lesson to {}", out.path.display());
+            } else {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                    "id": out.id,
+                    "saved": out.path.display().to_string(),
+                    "possible_supersedes": out.possible_supersedes,
+                    "possible_conflicts": out.possible_conflicts,
+                }))?);
+            }
         }
         Commands::LogSession {
             id,
@@ -279,8 +352,16 @@ async fn main() -> Result<()> {
             span,
             offset,
             limit,
+            filter_path,
         } => {
-            let res = engine.zoom(&scope, start_seq, span, offset, limit)?;
+            let res = engine.zoom_filtered(
+                &scope,
+                start_seq,
+                span,
+                offset,
+                limit,
+                filter_path.as_deref(),
+            )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::PutNode {
@@ -346,6 +427,51 @@ async fn main() -> Result<()> {
                     }))?
                 );
             }
+        }
+        Commands::SyncTree { action } => match action {
+            SyncTreeAction::Snapshot => {
+                let res = engine.prolly_snapshot()?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+            SyncTreeAction::Diff { remote_root } => {
+                let res = engine.prolly_diff(&remote_root)?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+            SyncTreeAction::Pull { url } => {
+                let res = engine.prolly_pull_from_peer(&url).await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+        },
+        Commands::CheckInvariants {
+            path,
+            symbols,
+            scope,
+            max_tokens,
+            format,
+        } => {
+            let res = engine.check_invariants(
+                path.as_deref(),
+                &symbols,
+                scope.as_deref(),
+                max_tokens,
+            )?;
+            if format == "hook" {
+                let hook = format_hook_output(&res);
+                if hook.as_object().is_some_and(|m| !m.is_empty()) {
+                    println!("{}", serde_json::to_string(&hook)?);
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+        }
+        Commands::SliceSession {
+            session_id,
+            target,
+            max_tokens,
+            max_hops,
+        } => {
+            let res = engine.slice_session(&session_id, &target, max_tokens, max_hops)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Mcp => {
             mcp::run_stdio_server(&engine)?;

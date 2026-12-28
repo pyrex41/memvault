@@ -17,6 +17,8 @@ ascent! {
     relation unsupported(String);
     relation live_fact(String, String);             // (fact_id, scope)
     relation conflict(String, String, String);      // (scope, fact_a, fact_b)
+    // Active assumptions supporting either side of a live conflict.
+    relation conflict_blame(String, String, String, String); // (scope, fact_a, fact_b, assumption_id)
 
     // Reaching definitions: a fact is killed when a supported fact supersedes it.
     killed(old) <-- supersedes(new_f, old), !unsupported(new_f);
@@ -36,6 +38,16 @@ ascent! {
         live_fact(a, scope),
         live_fact(b, scope),
         if a < b;
+
+    // Identify which active assumptions can be retracted to resolve a conflict.
+    conflict_blame(scope, a, b, assum) <--
+        conflict(scope, a, b),
+        justified_by(a, assum, _),
+        assumption_active(assum);
+    conflict_blame(scope, a, b, assum) <--
+        conflict(scope, a, b),
+        justified_by(b, assum, _),
+        assumption_active(assum);
 }
 
 pub struct AtmsInput {
@@ -52,6 +64,7 @@ pub struct AtmsViews {
     pub killed_facts: Vec<String>,
     pub unsupported_facts: Vec<String>,
     pub conflicts: Vec<(String, String, String)>,
+    pub conflict_blame: Vec<(String, String, String, String)>,
 }
 
 pub fn evaluate_atms(input: &AtmsInput) -> AtmsViews {
@@ -68,7 +81,11 @@ pub fn evaluate_atms(input: &AtmsInput) -> AtmsViews {
     for (new_f, old) in &input.supersedes {
         prog.supersedes.push((new_f.clone(), old.clone()));
     }
-    for (a, b) in &input.nogoods {
+    for (x, y) in &input.nogoods {
+        if x == y {
+            continue;
+        }
+        let (a, b) = if x < y { (x, y) } else { (y, x) };
         prog.nogood.push((a.clone(), b.clone()));
     }
 
@@ -79,6 +96,7 @@ pub fn evaluate_atms(input: &AtmsInput) -> AtmsViews {
         killed_facts: prog.killed.into_iter().map(|(x,)| x).collect(),
         unsupported_facts: prog.unsupported.into_iter().map(|(x,)| x).collect(),
         conflicts: prog.conflict.into_iter().collect(),
+        conflict_blame: prog.conflict_blame.into_iter().collect(),
     };
     out.live_facts.sort();
     out.killed_facts.sort();
@@ -87,6 +105,8 @@ pub fn evaluate_atms(input: &AtmsInput) -> AtmsViews {
     out.unsupported_facts.dedup();
     out.conflicts.sort();
     out.conflicts.dedup();
+    out.conflict_blame.sort();
+    out.conflict_blame.dedup();
     out
 }
 
@@ -160,5 +180,47 @@ mod tests {
             views.conflicts,
             vec![("project:x".into(), "a".into(), "b".into())]
         );
+    }
+
+    #[test]
+    fn nogoods_canonicalize_ignore_self_and_report_blame() {
+        let input = AtmsInput {
+            facts: vec![
+                ("a".into(), "scope1".into(), 100),
+                ("b".into(), "scope1".into(), 110),
+                ("c".into(), "scope2".into(), 120),
+            ],
+            active_assumptions: vec!["assum_a".into(), "assum_b".into()],
+            justifications: vec![
+                ("a".into(), "assum_a".into(), "turn-1".into()),
+                ("b".into(), "assum_b".into(), "turn-2".into()),
+            ],
+            supersedes: vec![],
+            nogoods: vec![
+                ("b".into(), "a".into()), // reversed order
+                ("a".into(), "a".into()), // self-nogood ignored
+                ("a".into(), "c".into()), // cross-scope: not a same-scope conflict
+            ],
+        };
+        let views = evaluate_atms(&input);
+        assert_eq!(
+            views.conflicts,
+            vec![("scope1".into(), "a".into(), "b".into())]
+        );
+        assert_eq!(
+            views.conflict_blame,
+            vec![
+                ("scope1".into(), "a".into(), "b".into(), "assum_a".into()),
+                ("scope1".into(), "a".into(), "b".into(), "assum_b".into()),
+            ]
+        );
+
+        // Retracting one supporting assumption clears the conflict.
+        let resolved = evaluate_atms(&AtmsInput {
+            active_assumptions: vec!["assum_a".into()],
+            ..input
+        });
+        assert!(resolved.conflicts.is_empty());
+        assert!(resolved.conflict_blame.is_empty());
     }
 }

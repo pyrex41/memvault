@@ -1,3 +1,4 @@
+use crate::egraph::Canonicalizer;
 use crate::model::{NoteTier, ParsedNote, TimelineEntry, TreeNode};
 use crate::store::SqliteStore;
 use anyhow::Result;
@@ -369,10 +370,27 @@ pub fn query_bloom(query: &str) -> u64 {
     bloom
 }
 
+/// Canonicalized variant of `query_bloom` so aliased terms hash to the same bits.
+pub fn query_bloom_canonical(query: &str, canon: &Canonicalizer) -> u64 {
+    let mut bloom = 0u64;
+    let full = query.trim();
+    if !full.is_empty() {
+        bloom_add(&mut bloom, &canon.canonical(full));
+    }
+    for word in full.split(|c: char| !c.is_alphanumeric()) {
+        if word.len() >= 2 {
+            bloom_add(&mut bloom, &canon.canonical(word));
+        }
+    }
+    bloom
+}
+
 /// Recompute cached `TreeMeasure` columns bottom-up for every scope after any
 /// change to notes, tree nodes, or ATMS liveness.
 pub fn recompute_tree_measures(store: &mut SqliteStore) -> Result<()> {
     let scopes = store.list_scopes()?;
+    let live = store.live_fact_set()?;
+    let canon = store.load_canonicalizer()?;
     for scope in scopes {
         let slots = store.list_session_slots(Some(&scope))?;
         if slots.is_empty() {
@@ -381,7 +399,7 @@ pub fn recompute_tree_measures(store: &mut SqliteStore) -> Result<()> {
         let total = slots.len() as u32;
         let mut leaves: HashMap<u32, TreeMeasure> = HashMap::new();
         for (_, seq, sid) in &slots {
-            leaves.insert(*seq, store.session_measure(sid)?);
+            leaves.insert(*seq, store.session_measure_with_live(sid, &live, &canon)?);
         }
 
         let mut node_map: HashMap<(u32, u32), TreeNode> = HashMap::new();
@@ -524,13 +542,15 @@ pub fn zoom_budget(
             "max_tokens": max_tokens,
             "tokens_used": 0,
             "expansions": 0,
+            "truncated": false,
             "query_bloom": format!("{:016x}", query_bloom(query)),
             "frontier": []
         }));
     }
     let total = slots.len() as u32;
     let slot_map: HashMap<u32, String> = slots.into_iter().map(|(_, seq, sid)| (seq, sid)).collect();
-    let q_bloom = query_bloom(query);
+    let canon = store.load_canonicalizer()?;
+    let q_bloom = query_bloom_canonical(query, &canon);
 
     let mut cover_index: HashMap<(u32, u32), FrontierNode> = HashMap::new();
     for measured in store.load_measured_nodes(scope)? {
@@ -551,9 +571,10 @@ pub fn zoom_budget(
         );
     }
     // Synthetic level-0 leaves for uncompacted sessions.
+    let live = store.live_fact_set()?;
     for (seq, sid) in &slot_map {
         if !cover_index.contains_key(&(0, *seq)) {
-            let m = store.session_measure(sid)?;
+            let m = store.session_measure_with_live(sid, &live, &canon)?;
             let text = match store.get_note_meta(sid)? {
                 Some((_, title, _, _)) => format!("[uncompacted] {sid}: {title}"),
                 None => format!("[uncompacted] {sid}"),
@@ -577,12 +598,22 @@ pub fn zoom_budget(
         }
     }
 
-    let initial = cover_range(0, total, &cover_index);
+    let mut initial = cover_range(0, total, &cover_index);
     let mut used_tokens: i64 = initial.iter().map(|n| n.measure.token_count as i64).sum();
-    if used_tokens > max_tokens as i64 {
-        anyhow::bail!(
-            "coarsest frontier for scope={scope} needs {used_tokens} tokens > max_tokens={max_tokens}; write merged summaries with put_tree_node or raise the budget"
-        );
+    let mut truncated = false;
+
+    while used_tokens > max_tokens as i64 && initial.len() > 1 {
+        if let Some((drop_idx, _)) = initial
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, n)| (n.relevance, n.start_seq))
+        {
+            let removed = initial.remove(drop_idx);
+            used_tokens -= removed.measure.token_count as i64;
+            truncated = true;
+        } else {
+            break;
+        }
     }
 
     let mut frontier: HashMap<(u32, u32), FrontierNode> = initial
@@ -687,6 +718,7 @@ pub fn zoom_budget(
         "max_tokens": max_tokens,
         "tokens_used": used_tokens as u32,
         "expansions": expansions,
+        "truncated": truncated,
         "query_bloom": format!("{:016x}", q_bloom),
         "frontier": entries
     }))
@@ -750,8 +782,14 @@ mod tests {
             supersedes: vec![],
             contradicts: vec![],
             assumptions: vec![],
+            aliases: vec![],
+            paths: vec![],
+            symbols: vec![],
             scope: Some("demo".into()),
             statement: None,
+            status: None,
+            valid_to: None,
+            retract_reason: None,
             tier_raw: None,
             wikilinks: vec![],
             updated_at: "2026-12-25T10:00:00Z".into(),

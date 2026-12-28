@@ -44,8 +44,17 @@ pub struct Frontmatter {
     pub contradicts: Vec<String>,
     #[serde(default)]
     pub assumptions: Vec<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub symbols: Vec<String>,
     pub scope: Option<String>,
     pub statement: Option<String>,
+    pub status: Option<String>,
+    pub valid_to: Option<i64>,
+    pub retract_reason: Option<String>,
     pub updated_at: Option<String>,
 }
 
@@ -61,8 +70,14 @@ pub struct ParsedNote {
     pub supersedes: Vec<String>,
     pub contradicts: Vec<String>,
     pub assumptions: Vec<String>,
+    pub aliases: Vec<String>,
+    pub paths: Vec<String>,
+    pub symbols: Vec<String>,
     pub scope: Option<String>,
     pub statement: Option<String>,
+    pub status: Option<String>,
+    pub valid_to: Option<i64>,
+    pub retract_reason: Option<String>,
     pub tier_raw: Option<String>,
     pub wikilinks: Vec<String>,
     pub updated_at: String,

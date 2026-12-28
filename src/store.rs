@@ -1,5 +1,6 @@
 use crate::atms::{evaluate_atms, AtmsInput, AtmsViews};
 use crate::datalog::MaterializedViews;
+use crate::egraph::{canonical_active_assumptions, Canonicalizer};
 use crate::rank::Activation;
 use crate::model::{NoteTier, ParsedNote, PendingCompaction, SearchHit, TreeNode};
 use crate::tree::{bloom_add, tokens_from_chars, MeasuredNode, TreeMeasure};
@@ -9,6 +10,20 @@ use rusqlite::{params, Connection};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct LiveLessonMeta {
+    pub id: String,
+    pub title: String,
+    pub project: Option<String>,
+    pub rel_path: String,
+    pub body: String,
+    pub scope: String,
+    pub tags: Vec<String>,
+    pub paths: Vec<String>,
+    pub symbols: Vec<String>,
+    pub assumptions: Vec<String>,
+}
 
 pub struct SqliteStore {
     conn: Connection,
@@ -175,6 +190,46 @@ impl SqliteStore {
                 accessed_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_access_item ON access_log(item_id, accessed_at DESC);
+
+            -- v0.4: E-graph alias pairs for deterministic union-find canonicalization
+            CREATE TABLE IF NOT EXISTS note_aliases (
+                term_a TEXT NOT NULL,
+                term_b TEXT NOT NULL,
+                PRIMARY KEY (term_a, term_b)
+            );
+
+            -- v0.4: ATMS conflict blame materialized view
+            CREATE TABLE IF NOT EXISTS mv_conflict_blame (
+                scope TEXT NOT NULL,
+                fact_a TEXT NOT NULL,
+                fact_b TEXT NOT NULL,
+                assumption_id TEXT NOT NULL,
+                PRIMARY KEY (scope, fact_a, fact_b, assumption_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_mv_conflict_blame_a ON mv_conflict_blame(fact_a);
+            CREATE INDEX IF NOT EXISTS idx_mv_conflict_blame_b ON mv_conflict_blame(fact_b);
+
+            -- v0.4: Prolly tree root heads per scope
+            CREATE TABLE IF NOT EXISTS mv_prolly_heads (
+                scope TEXT PRIMARY KEY,
+                root_hash TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            -- v0.4: Phase 1 Rete-style invariant triggers
+            CREATE TABLE IF NOT EXISTS note_paths (
+                note_id TEXT NOT NULL,
+                pattern TEXT NOT NULL,
+                PRIMARY KEY (note_id, pattern)
+            );
+            CREATE INDEX IF NOT EXISTS idx_note_paths_pattern ON note_paths(pattern);
+
+            CREATE TABLE IF NOT EXISTS note_symbols (
+                note_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                PRIMARY KEY (note_id, symbol)
+            );
+            CREATE INDEX IF NOT EXISTS idx_note_symbols_symbol ON note_symbols(symbol);
             "#,
         )?;
 
@@ -216,6 +271,9 @@ impl SqliteStore {
             DELETE FROM mv_ungrounded_lessons;
             DELETE FROM mv_conflict_pairs;
             DELETE FROM note_links;
+            DELETE FROM note_aliases;
+            DELETE FROM note_paths;
+            DELETE FROM note_symbols;
             DELETE FROM justifications WHERE origin = 'markdown';
             DELETE FROM fact_supersedes WHERE origin = 'markdown';
             DELETE FROM nogoods WHERE origin = 'markdown';
@@ -230,8 +288,23 @@ impl SqliteStore {
             let mut ins_src = tx.prepare("INSERT OR IGNORE INTO note_sources (lesson_id, session_id) VALUES (?1, ?2)")?;
             let mut ins_fts = tx.prepare("INSERT INTO notes_fts (id, title, body, tags) VALUES (?1, ?2, ?3, ?4)")?;
             let mut ins_link = tx.prepare("INSERT OR IGNORE INTO note_links (from_id, to_id) VALUES (?1, ?2)")?;
+            let mut ins_alias = tx.prepare("INSERT OR IGNORE INTO note_aliases (term_a, term_b) VALUES (?1, ?2)")?;
+            let mut ins_path = tx.prepare("INSERT OR IGNORE INTO note_paths (note_id, pattern) VALUES (?1, ?2)")?;
+            let mut ins_sym = tx.prepare("INSERT OR IGNORE INTO note_symbols (note_id, symbol) VALUES (?1, ?2)")?;
             let mut ins_assumption = tx.prepare(
                 "INSERT OR IGNORE INTO assumptions (id, scope, statement, status, valid_from, valid_to, retract_reason) VALUES (?1, ?2, ?3, 'active', ?4, NULL, NULL)",
+            )?;
+            let mut upsert_assumption = tx.prepare(
+                r#"
+                INSERT INTO assumptions (id, scope, statement, status, valid_from, valid_to, retract_reason)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ON CONFLICT(id) DO UPDATE SET
+                    scope = excluded.scope,
+                    statement = excluded.statement,
+                    status = excluded.status,
+                    valid_to = excluded.valid_to,
+                    retract_reason = excluded.retract_reason
+                "#,
             )?;
             let mut ins_just = tx.prepare(
                 "INSERT OR IGNORE INTO justifications (fact_id, assumption_id, source_turn_id, origin) VALUES (?1, ?2, ?3, 'markdown')",
@@ -263,17 +336,41 @@ impl SqliteStore {
                 for l in &n.wikilinks {
                     ins_link.execute(params![n.id, l])?;
                 }
+                for alias in &n.aliases {
+                    if !alias.is_empty() && *alias != n.id {
+                        ins_alias.execute(params![n.id, alias])?;
+                    }
+                }
+                for pat in &n.paths {
+                    if !pat.is_empty() {
+                        ins_path.execute(params![n.id, pat])?;
+                    }
+                }
+                for sym in &n.symbols {
+                    if !sym.is_empty() {
+                        ins_sym.execute(params![n.id, sym])?;
+                    }
+                }
                 let tags_joined = n.tags.join(" ");
                 ins_fts.execute(params![n.id, n.title, n.body, tags_joined])?;
 
                 let scope = n.scope.clone().or_else(|| n.project.clone()).unwrap_or_else(|| "global".into());
                 // Dedicated assumption notes (tier: assumption or _assumptions/*.md)
-                // declare world-state anchors; INSERT OR IGNORE preserves retractions.
+                // declare world-state anchors and persist retraction status in Markdown.
                 if n.tier_raw.as_deref() == Some("assumption")
                     || n.rel_path.replace('\\', "/").starts_with("_assumptions/")
                 {
                     let statement = n.statement.clone().unwrap_or_else(|| n.title.clone());
-                    ins_assumption.execute(params![n.id, scope, statement, ts])?;
+                    let status = n.status.as_deref().unwrap_or("active");
+                    upsert_assumption.execute(params![
+                        n.id,
+                        scope,
+                        statement,
+                        status,
+                        ts,
+                        n.valid_to,
+                        n.retract_reason
+                    ])?;
                 }
                 for a in &n.assumptions {
                     ins_assumption.execute(params![a, scope.clone(), a.clone(), ts])?;
@@ -284,6 +381,9 @@ impl SqliteStore {
                     ins_super.execute(params![n.id, old, ts])?;
                 }
                 for other in &n.contradicts {
+                    if n.id == *other {
+                        continue;
+                    }
                     let (a, b) = if n.id < *other { (&n.id, other) } else { (other, &n.id) };
                     ins_nogood.execute(params![a, b])?;
                 }
@@ -619,6 +719,9 @@ impl SqliteStore {
         if let Some(r) = rows.next()? {
             let sources = self.sources_map()?.remove(id).unwrap_or_default();
             let active = self.active_lesson_set()?.contains(id);
+            let tags = self.list_note_tags(id)?;
+            let paths = self.list_note_paths(id)?;
+            let symbols = self.list_note_symbols(id)?;
             Ok(Some(serde_json::json!({
                 "id": r.get::<_, String>(0)?,
                 "tier": r.get::<_, String>(1)?,
@@ -628,6 +731,9 @@ impl SqliteStore {
                 "rel_path": r.get::<_, String>(5)?,
                 "active": active,
                 "sources": sources,
+                "tags": tags,
+                "paths": paths,
+                "symbols": symbols,
                 "body": r.get::<_, String>(6)?,
             })))
         } else {
@@ -668,7 +774,7 @@ impl SqliteStore {
                 true
             };
             let is_live = if tier == "lesson" {
-                live_set.contains(&id) && is_active
+                live_set.contains(&id)
             } else {
                 true
             };
@@ -791,13 +897,31 @@ impl SqliteStore {
                 Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
             }
             "conflicts" => {
-                let mut stmt = self
-                    .conn
-                    .prepare("SELECT note_a, note_b FROM mv_conflict_pairs ORDER BY note_a, note_b")?;
+                let mut stmt = self.conn.prepare(
+                    r#"
+                    SELECT c.scope, c.fact_a, c.fact_b,
+                           COALESCE(GROUP_CONCAT(b.assumption_id, ','), '') AS blamed
+                    FROM mv_atms_conflicts c
+                    LEFT JOIN mv_conflict_blame b
+                      ON b.scope = c.scope AND b.fact_a = c.fact_a AND b.fact_b = c.fact_b
+                    GROUP BY c.scope, c.fact_a, c.fact_b
+                    ORDER BY c.scope, c.fact_a, c.fact_b
+                    "#,
+                )?;
                 let rows = stmt.query_map([], |r| {
+                    let blamed_raw: String = r.get(3)?;
+                    let mut blamed: Vec<String> = blamed_raw
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .collect();
+                    blamed.sort();
+                    blamed.dedup();
                     Ok(serde_json::json!({
-                        "note_a": r.get::<_, String>(0)?,
-                        "note_b": r.get::<_, String>(1)?,
+                        "scope": r.get::<_, String>(0)?,
+                        "note_a": r.get::<_, String>(1)?,
+                        "note_b": r.get::<_, String>(2)?,
+                        "blamed_assumptions": blamed,
                     }))
                 })?;
                 Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -829,7 +953,17 @@ impl SqliteStore {
 
     // --- v0.3: ATMS / reaching definitions ---
 
+    pub fn load_canonicalizer(&self) -> Result<Canonicalizer> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT term_a, term_b FROM note_aliases ORDER BY term_a, term_b")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let pairs: Vec<(String, String)> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Canonicalizer::from_pairs(pairs))
+    }
+
     pub fn load_atms_input(&self) -> Result<AtmsInput> {
+        let canon = self.load_canonicalizer()?;
         let mut facts = Vec::new();
         {
             let mut stmt = self.conn.prepare("SELECT id, project, updated_at FROM notes")?;
@@ -845,13 +979,24 @@ impl SqliteStore {
                 facts.push((id, project.unwrap_or_else(|| "global".into()), ts));
             }
         }
-        let active_assumptions = self.query_strings("SELECT id FROM assumptions WHERE status = 'active' ORDER BY id")?;
+        let all_assumptions = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, status FROM assumptions ORDER BY id")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let active_assumptions = canonical_active_assumptions(&all_assumptions, &canon);
         let justifications = {
             let mut stmt = self.conn.prepare(
                 "SELECT fact_id, assumption_id, source_turn_id FROM justifications ORDER BY fact_id, assumption_id, source_turn_id",
             )?;
             let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    canon.canonical(&r.get::<_, String>(1)?),
+                    r.get::<_, String>(2)?,
+                ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
@@ -893,6 +1038,7 @@ impl SqliteStore {
             DELETE FROM mv_killed_facts;
             DELETE FROM mv_unsupported_facts;
             DELETE FROM mv_atms_conflicts;
+            DELETE FROM mv_conflict_blame;
             "#,
         )?;
         {
@@ -914,9 +1060,45 @@ impl SqliteStore {
             for (scope, a, b) in &views.conflicts {
                 s.execute(params![scope, a, b])?;
             }
+            let mut s = tx.prepare(
+                "INSERT OR IGNORE INTO mv_conflict_blame (scope, fact_a, fact_b, assumption_id) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (scope, a, b, assumption_id) in &views.conflict_blame {
+                s.execute(params![scope, a, b, assumption_id])?;
+            }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn add_nogood(&self, fact_x: &str, fact_y: &str) -> Result<()> {
+        if fact_x == fact_y {
+            anyhow::bail!("fact cannot conflict with itself ({fact_x})");
+        }
+        let (a, b) = if fact_x < fact_y {
+            (fact_x, fact_y)
+        } else {
+            (fact_y, fact_x)
+        };
+        self.conn.execute(
+            "INSERT OR IGNORE INTO nogoods (fact_a, fact_b, origin) VALUES (?1, ?2, 'manual')",
+            params![a, b],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_atms_conflicts(&self) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT scope, fact_a, fact_b FROM mv_atms_conflicts ORDER BY scope, fact_a, fact_b")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn live_fact_set(&self) -> Result<HashSet<String>> {
@@ -944,8 +1126,17 @@ impl SqliteStore {
         Ok(map)
     }
 
-    /// Flip an assumption to retracted. Returns `(previous_status, valid_to)` or
-    /// `None` when the assumption does not exist. Does not delete the Markdown.
+    pub fn get_assumption_meta(&self, id: &str) -> Result<Option<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT scope, statement FROM assumptions WHERE id = ?1")?;
+        let mut rows = stmt.query(params![id])?;
+        let Some(r) = rows.next()? else { return Ok(None) };
+        Ok(Some((r.get(0)?, r.get(1)?)))
+    }
+
+    /// Flip an assumption (and any aliases in its e-class) to retracted.
+    /// Returns `(previous_status, valid_to)` or `None` when the assumption does not exist.
     pub fn retract_assumption(&mut self, id: &str, reason: &str) -> Result<Option<(String, i64)>> {
         let now = Utc::now().timestamp();
         let mut stmt = self
@@ -955,13 +1146,19 @@ impl SqliteStore {
         let Some(r) = rows.next()? else { return Ok(None) };
         let prev_status: String = r.get(0)?;
         let prev_valid_to: Option<i64> = r.get(1)?;
+        drop(rows);
+        drop(stmt);
         if prev_status == "retracted" {
             return Ok(Some((prev_status, prev_valid_to.unwrap_or(now))));
         }
-        self.conn.execute(
+        let canon = self.load_canonicalizer()?;
+        let members = canon.members(id);
+        let mut upd = self.conn.prepare(
             "UPDATE assumptions SET status = 'retracted', valid_to = ?2, retract_reason = ?3 WHERE id = ?1",
-            params![id, now, reason],
         )?;
+        for m in members {
+            upd.execute(params![m, now, reason])?;
+        }
         Ok(Some(("active".into(), now)))
     }
 
@@ -1044,6 +1241,27 @@ impl SqliteStore {
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
+        let conflict_blame: Vec<Value> = {
+            let mut stmt = self.conn.prepare(
+                r#"
+                SELECT scope,
+                       CASE WHEN fact_a = ?1 THEN fact_b ELSE fact_a END AS other_fact,
+                       assumption_id
+                FROM mv_conflict_blame
+                WHERE fact_a = ?1 OR fact_b = ?1
+                ORDER BY scope, other_fact, assumption_id
+                "#,
+            )?;
+            let rows = stmt.query_map(params![fact_id], |r| {
+                Ok(serde_json::json!({
+                    "scope": r.get::<_, String>(0)?,
+                    "other_fact": r.get::<_, String>(1)?,
+                    "assumption_id": r.get::<_, String>(2)?,
+                }))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
         Ok(serde_json::json!({
             "fact_id": fact_id,
             "note": note.map(|(tier, title, project, rel_path)| serde_json::json!({
@@ -1058,6 +1276,7 @@ impl SqliteStore {
             "killed_by": killed_by,
             "nogoods": nogoods,
             "conflicts": conflicts,
+            "conflict_blame": conflict_blame,
         }))
     }
 
@@ -1124,6 +1343,17 @@ impl SqliteStore {
     /// Monoid measure of one session leaf: timestamp range, tag/path Bloom, and
     /// live ATMS facts whose justification or source lineage touches this turn.
     pub fn session_measure(&self, session_id: &str) -> Result<TreeMeasure> {
+        let live = self.live_fact_set()?;
+        let canon = self.load_canonicalizer()?;
+        self.session_measure_with_live(session_id, &live, &canon)
+    }
+
+    pub fn session_measure_with_live(
+        &self,
+        session_id: &str,
+        live: &HashSet<String>,
+        canon: &Canonicalizer,
+    ) -> Result<TreeMeasure> {
         let mut m = TreeMeasure::default();
         let mut stmt = self
             .conn
@@ -1142,9 +1372,8 @@ impl SqliteStore {
             "SELECT tag FROM note_tags WHERE note_id = ?1 ORDER BY tag",
             session_id,
         )? {
-            bloom_add(&mut m.tag_bloom, &tag);
+            bloom_add(&mut m.tag_bloom, &canon.canonical(&tag));
         }
-        let live = self.live_fact_set()?;
         let mut facts = HashSet::new();
         {
             let mut stmt = self.conn.prepare(
@@ -1165,7 +1394,7 @@ impl SqliteStore {
                     "SELECT tag FROM note_tags WHERE note_id = ?1 ORDER BY tag",
                     &lesson,
                 )? {
-                    bloom_add(&mut m.tag_bloom, &tag);
+                    bloom_add(&mut m.tag_bloom, &canon.canonical(&tag));
                 }
                 if let Some((_, _, _, rel_path)) = self.get_note_meta(&lesson)? {
                     bloom_add(&mut m.tag_bloom, &rel_path);
@@ -1202,6 +1431,156 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    pub fn list_all_measured_nodes(&self) -> Result<Vec<MeasuredNode>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT scope, level, start_seq, span, summary, char_len, updated_at,
+                   token_count, min_ts, max_ts, live_fact_count, tag_bloom
+            FROM tree_nodes
+            ORDER BY scope ASC, level ASC, start_seq ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(MeasuredNode {
+                node: TreeNode {
+                    scope: r.get(0)?,
+                    level: r.get::<_, i64>(1)? as u32,
+                    start_seq: r.get::<_, i64>(2)? as u32,
+                    span: r.get::<_, i64>(3)? as u32,
+                    summary: r.get(4)?,
+                    char_len: r.get::<_, i64>(5)? as usize,
+                    updated_at: r.get(6)?,
+                },
+                measure: TreeMeasure {
+                    token_count: r.get::<_, i64>(7)? as u32,
+                    min_ts: r.get::<_, i64>(8)?,
+                    max_ts: r.get::<_, i64>(9)?,
+                    live_fact_count: r.get::<_, i64>(10)? as u32,
+                    tag_bloom: r.get::<_, i64>(11)? as u64,
+                },
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn upsert_prolly_head(&self, scope: &str, root_hash: &str, updated_at: &str) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO mv_prolly_heads (scope, root_hash, updated_at)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(scope) DO UPDATE SET
+                root_hash = excluded.root_hash,
+                updated_at = excluded.updated_at
+            "#,
+            params![scope, root_hash, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_prolly_head(&self, scope: &str) -> Result<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT root_hash FROM mv_prolly_heads WHERE scope = ?1")?;
+        let mut rows = stmt.query(params![scope])?;
+        if let Some(r) = rows.next()? {
+            Ok(Some(r.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn list_conflict_blame_map(&self) -> Result<HashMap<(String, String, String), Vec<String>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT scope, fact_a, fact_b, assumption_id FROM mv_conflict_blame ORDER BY scope, fact_a, fact_b, assumption_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut map: HashMap<(String, String, String), Vec<String>> = HashMap::new();
+        for r in rows {
+            let (scope, a, b, assum) = r?;
+            map.entry((scope, a, b)).or_default().push(assum);
+        }
+        Ok(map)
+    }
+
+    pub fn list_note_tags(&self, note_id: &str) -> Result<Vec<String>> {
+        self.query_strings_with(
+            "SELECT tag FROM note_tags WHERE note_id = ?1 ORDER BY tag",
+            note_id,
+        )
+    }
+
+    pub fn list_note_paths(&self, note_id: &str) -> Result<Vec<String>> {
+        self.query_strings_with(
+            "SELECT pattern FROM note_paths WHERE note_id = ?1 ORDER BY pattern",
+            note_id,
+        )
+    }
+
+    pub fn list_note_symbols(&self, note_id: &str) -> Result<Vec<String>> {
+        self.query_strings_with(
+            "SELECT symbol FROM note_symbols WHERE note_id = ?1 ORDER BY symbol",
+            note_id,
+        )
+    }
+
+    pub fn list_note_assumptions(&self, note_id: &str) -> Result<Vec<String>> {
+        self.query_strings_with(
+            "SELECT DISTINCT assumption_id FROM justifications WHERE fact_id = ?1 ORDER BY assumption_id",
+            note_id,
+        )
+    }
+
+    /// Fetch all ATMS-live lessons along with their scope, tags, paths, symbols, and assumptions.
+    pub fn list_live_lessons_meta(&self) -> Result<Vec<LiveLessonMeta>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT n.id, n.title, n.project, n.rel_path, n.body, m.scope
+            FROM mv_live_facts m
+            JOIN notes n ON n.id = m.fact_id
+            WHERE n.tier = 'lesson'
+            ORDER BY n.id
+            "#,
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, title, project, rel_path, body, scope) = r?;
+            let tags = self.list_note_tags(&id)?;
+            let paths = self.list_note_paths(&id)?;
+            let symbols = self.list_note_symbols(&id)?;
+            let assumptions = self.list_note_assumptions(&id)?;
+            out.push(LiveLessonMeta {
+                id,
+                title,
+                project,
+                rel_path,
+                body,
+                scope,
+                tags,
+                paths,
+                symbols,
+                assumptions,
+            });
+        }
+        Ok(out)
+    }
+
     fn query_strings(&self, sql: &str) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -1235,8 +1614,14 @@ mod tests {
             supersedes: vec![],
             contradicts: vec![],
             assumptions: vec![],
+            aliases: vec![],
+            paths: vec![],
+            symbols: vec![],
             scope: Some("memvault".into()),
             statement: None,
+            status: None,
+            valid_to: None,
+            retract_reason: None,
             tier_raw: None,
             wikilinks: vec![],
             updated_at: "2026-12-25T12:00:00Z".into(),
@@ -1255,8 +1640,14 @@ mod tests {
             supersedes: vec![],
             contradicts: vec![],
             assumptions: vec![],
+            aliases: vec![],
+            paths: vec![],
+            symbols: vec![],
             scope: Some("memvault".into()),
             statement: None,
+            status: None,
+            valid_to: None,
+            retract_reason: None,
             tier_raw: None,
             wikilinks: vec![],
             updated_at: "2026-12-25T12:05:00Z".into(),
@@ -1275,8 +1666,14 @@ mod tests {
             supersedes: vec!["sqlite-busy-timeout-old".into()],
             contradicts: vec![],
             assumptions: vec![],
+            aliases: vec![],
+            paths: vec![],
+            symbols: vec![],
             scope: Some("memvault".into()),
             statement: None,
+            status: None,
+            valid_to: None,
+            retract_reason: None,
             tier_raw: None,
             wikilinks: vec![],
             updated_at: "2026-12-25T12:10:00Z".into(),
@@ -1295,6 +1692,64 @@ mod tests {
         // (the old lesson is killed by supersedes).
         assert_eq!(m.live_fact_count, 1);
         assert!(m.min_ts > 0 && m.tag_bloom != 0);
+    }
+
+    #[test]
+    fn manual_nogood_surfaces_conflict_and_retraction_clears_it() {
+        let mut store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        let make_lesson = |id: &str, assumptions: Vec<String>| ParsedNote {
+            id: id.into(),
+            tier: NoteTier::Lesson,
+            title: id.into(),
+            project: Some("proj".into()),
+            summary: None,
+            tags: vec![],
+            sources: vec![],
+            supersedes: vec![],
+            contradicts: vec![],
+            assumptions,
+            aliases: vec![],
+            paths: vec![],
+            symbols: vec![],
+            scope: Some("proj".into()),
+            statement: None,
+            status: None,
+            valid_to: None,
+            retract_reason: None,
+            tier_raw: None,
+            wikilinks: vec![],
+            updated_at: "2026-12-25T12:00:00Z".into(),
+            rel_path: format!("lessons/{id}.md"),
+            abs_path: PathBuf::from(format!("lessons/{id}.md")),
+            body: "body".into(),
+        };
+
+        let notes = [
+            make_lesson("l1", vec!["a1".into()]),
+            make_lesson("l2", vec!["a2".into()]),
+        ];
+        let views = evaluate_views(&notes);
+        store.replace_semantic_all(&notes, &views).unwrap();
+        assert!(store.add_nogood("l1", "l1").is_err());
+        store.add_nogood("l2", "l1").unwrap();
+        store.refresh_atms().unwrap();
+
+        let conflicts = store.list_view("conflicts", None).unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0]["scope"], "proj");
+        assert_eq!(conflicts[0]["note_a"], "l1");
+        assert_eq!(conflicts[0]["note_b"], "l2");
+        assert_eq!(
+            conflicts[0]["blamed_assumptions"],
+            serde_json::json!(["a1", "a2"])
+        );
+        let explained = store.explain_fact("l1").unwrap();
+        assert_eq!(explained["conflict_blame"].as_array().unwrap().len(), 2);
+
+        store.retract_assumption("a2", "no longer valid").unwrap();
+        store.refresh_atms().unwrap();
+        assert!(store.list_atms_conflicts().unwrap().is_empty());
+        assert!(store.list_view("conflicts", None).unwrap().is_empty());
     }
 }
 
