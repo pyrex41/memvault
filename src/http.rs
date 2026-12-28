@@ -2,7 +2,10 @@ use crate::feedback::FeedbackEntry;
 use crate::model::{NoteTier, SearchEngine, SearchQuery};
 use crate::vault::VaultEngine;
 use anyhow::Result;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::header::{HOST, ORIGIN};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::http::StatusCode;
 use axum::body::Bytes;
 use axum::routing::{get, post};
@@ -26,6 +29,9 @@ struct SearchParams {
 struct GetNoteParams {
     target: Option<String>,
     max_tokens: Option<u32>,
+    from_line: Option<usize>,
+    max_lines: Option<usize>,
+    line_numbers: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -151,13 +157,118 @@ struct SliceSessionReq {
     max_hops: Option<usize>,
 }
 
-pub async fn serve(engine: VaultEngine, bind: &str) -> Result<()> {
-    let state = Arc::new(engine);
-    let app = Router::new()
+#[derive(Clone, Debug)]
+pub struct HttpGuardConfig {
+    pub bind_host: String,
+    pub allowed_origins: Vec<String>,
+    pub allowed_hosts: Vec<String>,
+}
+
+fn parse_env_list(var: &str) -> Vec<String> {
+    std::env::var(var)
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub fn extract_host_without_port(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &rest[..end];
+        }
+    }
+    match s.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => {
+            host
+        }
+        _ => s,
+    }
+}
+
+fn extract_origin_host(origin: &str) -> Option<&str> {
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?;
+    Some(extract_host_without_port(authority))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+impl HttpGuardConfig {
+    pub fn from_bind_and_env(bind: &str) -> Self {
+        Self {
+            bind_host: extract_host_without_port(bind).to_string(),
+            allowed_origins: parse_env_list("MEMVAULT_ALLOWED_ORIGINS"),
+            allowed_hosts: parse_env_list("MEMVAULT_ALLOWED_HOSTS"),
+        }
+    }
+
+    fn origin_allowed(&self, origin: &str) -> bool {
+        if self.allowed_origins.iter().any(|o| o == "*") {
+            return true;
+        }
+        let norm = origin.trim().trim_end_matches('/');
+        if self
+            .allowed_origins
+            .iter()
+            .any(|o| o.trim_end_matches('/').eq_ignore_ascii_case(norm))
+        {
+            return true;
+        }
+        extract_origin_host(norm).is_some_and(is_loopback_host)
+    }
+
+    fn host_allowed(&self, raw_host: &str) -> bool {
+        if self.bind_host == "0.0.0.0" && self.allowed_hosts.is_empty() {
+            return true;
+        }
+        let host = extract_host_without_port(raw_host);
+        is_loopback_host(host)
+            || host.eq_ignore_ascii_case(&self.bind_host)
+            || self
+                .allowed_hosts
+                .iter()
+                .any(|h| extract_host_without_port(h).eq_ignore_ascii_case(host))
+    }
+}
+
+async fn origin_host_guard(
+    State(guard): State<Arc<HttpGuardConfig>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if let Some(origin_val) = req.headers().get(ORIGIN) {
+        let origin = origin_val.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+        if !guard.origin_allowed(origin) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    if !(guard.bind_host == "0.0.0.0" && guard.allowed_hosts.is_empty()) {
+        if let Some(host_val) = req.headers().get(HOST) {
+            let host = host_val.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+            if !guard.host_allowed(host) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+    }
+    Ok(next.run(req).await)
+}
+
+pub fn build_router(engine: Arc<VaultEngine>, guard: HttpGuardConfig) -> Router {
+    let guard_state = Arc::new(guard);
+    Router::new()
         .route("/health", get(|| async { Json(json!({ "ok": true })) }))
         .route("/rebuild", post(handle_rebuild))
         .route("/search", get(handle_search))
         .route("/notes/:id", get(handle_get_note))
+        .route("/note/:id", get(handle_get_note))
         .route("/views/:kind", get(handle_view))
         .route("/lessons", post(handle_record_lesson))
         .route("/sessions", post(handle_archive_session))
@@ -175,8 +286,21 @@ pub async fn serve(engine: VaultEngine, bind: &str) -> Result<()> {
         .route("/sync/diff", post(sync_diff))
         .route("/invariants/check", post(handle_check_invariants))
         .route("/sessions/:id/slice", post(handle_slice_session))
-        .with_state(state);
+        .with_state(engine)
+        .layer(middleware::from_fn_with_state(
+            guard_state,
+            origin_host_guard,
+        ))
+}
 
+pub async fn serve(engine: VaultEngine, bind: &str) -> Result<()> {
+    let guard = HttpGuardConfig::from_bind_and_env(bind);
+    if guard.bind_host == "0.0.0.0" && guard.allowed_hosts.is_empty() {
+        eprintln!(
+            "WARNING: memvault HTTP bound to 0.0.0.0 with no MEMVAULT_ALLOWED_HOSTS; server is unauthenticated and Host checks are disabled."
+        );
+    }
+    let app = build_router(Arc::new(engine), guard);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     eprintln!("memvault HTTP listening on http://{bind}");
     axum::serve(listener, app).await?;
@@ -216,7 +340,14 @@ async fn handle_get_note(
     Query(p): Query<GetNoteParams>,
 ) -> Result<Json<Value>, StatusCode> {
     match engine
-        .get_note(&id, p.target.as_deref(), p.max_tokens)
+        .get_note_opts(
+            &id,
+            p.target.as_deref(),
+            p.max_tokens,
+            p.from_line,
+            p.max_lines,
+            p.line_numbers,
+        )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     {
         Some(note) => Ok(Json(note)),
@@ -475,4 +606,107 @@ async fn handle_slice_session(
         )
         .map_err(|_| StatusCode::NOT_FOUND)?;
     Ok(Json(serde_json::to_value(res).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn send_raw_get(addr: std::net::SocketAddr, path: &str, headers: &[(&str, &str)]) -> u16 {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("GET {path} HTTP/1.0\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        let status_line = resp.lines().next().unwrap_or("");
+        status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0)
+    }
+
+    async fn spawn_test_server(guard: HttpGuardConfig) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(Arc::new(VaultEngine::new("/tmp/mv-http-guard-test")), guard);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn origin_and_host_guard_enforces_loopback_and_allowlists() {
+        let guard = HttpGuardConfig {
+            bind_host: "127.0.0.1".into(),
+            allowed_origins: vec![],
+            allowed_hosts: vec![],
+        };
+        let (addr, handle) = spawn_test_server(guard).await;
+
+        assert_eq!(
+            send_raw_get(addr, "/health", &[("Host", "127.0.0.1:8080")]).await,
+            200
+        );
+        assert_eq!(
+            send_raw_get(
+                addr,
+                "/health",
+                &[("Host", "localhost:8080"), ("Origin", "http://localhost:3000")]
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send_raw_get(
+                addr,
+                "/health",
+                &[("Host", "127.0.0.1:8080"), ("Origin", "https://evil.example")]
+            )
+            .await,
+            403
+        );
+        assert_eq!(
+            send_raw_get(addr, "/health", &[("Host", "rebind.evil.example:8080")]).await,
+            403
+        );
+        handle.abort();
+
+        // Allowlist permits configured origin and still rejects others.
+        let allow_guard = HttpGuardConfig {
+            bind_host: "127.0.0.1".into(),
+            allowed_origins: vec!["https://app.example.com".into()],
+            allowed_hosts: vec![],
+        };
+        let (addr2, handle2) = spawn_test_server(allow_guard).await;
+        assert_eq!(
+            send_raw_get(
+                addr2,
+                "/health",
+                &[
+                    ("Host", "127.0.0.1:8080"),
+                    ("Origin", "https://app.example.com")
+                ]
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            send_raw_get(
+                addr2,
+                "/health",
+                &[("Host", "127.0.0.1:8080"), ("Origin", "https://evil.example")]
+            )
+            .await,
+            403
+        );
+        handle2.abort();
+    }
 }

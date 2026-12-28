@@ -787,6 +787,7 @@ impl SqliteStore {
                 live: is_live,
                 sources: sources_map.get(&id).cloned().unwrap_or_default(),
                 snippet,
+                context: None,
             });
             if out.len() >= limit {
                 break;
@@ -924,6 +925,7 @@ impl SqliteStore {
                 live: is_live,
                 sources: sources_map.get(&id).cloned().unwrap_or_default(),
                 snippet,
+                context: None,
             });
         }
         hits.sort_by(|a, b| {

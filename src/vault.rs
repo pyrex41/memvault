@@ -1,3 +1,4 @@
+use crate::context::VaultContext;
 use crate::datalog::{evaluate_pending_compactions, evaluate_views, MaterializedViews};
 use crate::invariants::{check_invariants, InvariantsResult};
 use crate::model::{
@@ -35,6 +36,111 @@ pub struct RecordLessonOutput {
     pub path: PathBuf,
     pub possible_supersedes: Vec<TriageCandidate>,
     pub possible_conflicts: Vec<TriageCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineSlice {
+    pub body: String,
+    pub total_lines: usize,
+    pub from_line: usize,
+    pub to_line: usize,
+    pub truncated: bool,
+}
+
+/// Parse optional `:from` or `:from:count` (1-indexed) suffixes without
+/// misparsing Windows drive letters such as `C:\notes\a.md` or `C:/notes/a.md`.
+pub fn parse_path_range(input: &str) -> (&str, Option<usize>, Option<usize>) {
+    let bytes = input.as_bytes();
+    let is_windows_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let min_colon_pos = if is_windows_drive { 3 } else { 1 };
+
+    let parse_pos = |s: &str| -> Option<usize> {
+        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse::<usize>().ok()
+        } else {
+            None
+        }
+    };
+
+    if let Some(last_colon) = input.rfind(':') {
+        if last_colon >= min_colon_pos {
+            let tail = &input[last_colon + 1..];
+            if let Some(last_num) = parse_pos(tail) {
+                let before_last = &input[..last_colon];
+                if let Some(prev_colon) = before_last.rfind(':') {
+                    if prev_colon >= min_colon_pos {
+                        let mid = &before_last[prev_colon + 1..];
+                        if let Some(first_num) = parse_pos(mid) {
+                            return (&before_last[..prev_colon], Some(first_num), Some(last_num));
+                        }
+                    }
+                }
+                return (before_last, Some(last_num), None);
+            }
+        }
+    }
+    (input, None, None)
+}
+
+/// Return a 1-indexed line window over `body`, optionally prefixed with line numbers.
+pub fn slice_lines(
+    body: &str,
+    from_line: Option<usize>,
+    max_lines: Option<usize>,
+    line_numbers: bool,
+) -> LineSlice {
+    let lines: Vec<&str> = body.lines().collect();
+    let total_lines = lines.len();
+    let start = from_line.unwrap_or(1).max(1);
+
+    if total_lines == 0 || start > total_lines {
+        return LineSlice {
+            body: String::new(),
+            total_lines,
+            from_line: start,
+            to_line: 0,
+            truncated: false,
+        };
+    }
+
+    if max_lines == Some(0) {
+        return LineSlice {
+            body: String::new(),
+            total_lines,
+            from_line: start,
+            to_line: 0,
+            truncated: true,
+        };
+    }
+
+    let end = match max_lines {
+        Some(count) => start.saturating_add(count).saturating_sub(1).min(total_lines),
+        None => total_lines,
+    };
+    let width = end.to_string().len();
+    let formatted: Vec<String> = lines[(start - 1)..end]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let line_no = start + i;
+            if line_numbers {
+                format!("{line_no:>width$}: {line}")
+            } else {
+                (*line).to_string()
+            }
+        })
+        .collect();
+
+    LineSlice {
+        body: formatted.join("\n"),
+        total_lines,
+        from_line: start,
+        to_line: end,
+        truncated: end < total_lines,
+    }
 }
 
 pub struct VaultEngine {
@@ -227,8 +333,13 @@ impl VaultEngine {
 
     pub fn search(&self, q: &SearchQuery) -> Result<Vec<SearchHit>> {
         let store = SqliteStore::open(&self.db_path())?;
+        let ctx = VaultContext::load(&self.root).unwrap_or_default();
         if q.query.trim().is_empty() {
-            return store.list_recent(q.tier, q.project.as_deref(), q.limit);
+            let mut hits = store.list_recent(q.tier, q.project.as_deref(), q.limit)?;
+            for hit in &mut hits {
+                hit.context = ctx.resolve(&hit.rel_path);
+            }
+            return Ok(hits);
         }
         let fetch_limit = (q.limit * 4).max(20);
 
@@ -270,14 +381,18 @@ impl VaultEngine {
         };
 
         let activation = compute_activation(&store)?;
-        store.enrich_hits(
+        let mut hits = store.enrich_hits(
             candidates,
             q.tier,
             q.project.as_deref(),
             q.include_superseded,
             &activation,
             q.limit,
-        )
+        )?;
+        for hit in &mut hits {
+            hit.context = ctx.resolve(&hit.rel_path);
+        }
+        Ok(hits)
     }
 
     /// Fetch a note by ID, automatically recording ACT-R access. When `target`
@@ -288,23 +403,89 @@ impl VaultEngine {
         target: Option<&str>,
         max_tokens: Option<u32>,
     ) -> Result<Option<Value>> {
+        self.get_note_opts(id, target, max_tokens, None, None, None)
+    }
+
+    /// Fetch a note by ID with optional line-range slicing (`:from[:count]` suffix
+    /// or explicit `from_line`/`max_lines`), optional line numbers, folder context
+    /// resolution (`_context.yaml`), and causal session slicing when no line range
+    /// is active.
+    pub fn get_note_opts(
+        &self,
+        id: &str,
+        target: Option<&str>,
+        max_tokens: Option<u32>,
+        from_line: Option<usize>,
+        max_lines: Option<usize>,
+        line_numbers: Option<bool>,
+    ) -> Result<Option<Value>> {
+        let (clean_id, parsed_from, parsed_count) = parse_path_range(id);
+        let eff_from = from_line.or(parsed_from);
+        let eff_max = max_lines.or(parsed_count);
+        let line_slice_active = eff_from.is_some() || eff_max.is_some();
+        let eff_line_numbers = line_numbers.unwrap_or(line_slice_active);
+
         let mut store = SqliteStore::open(&self.db_path())?;
-        let Some(mut note) = store.get_note_full(id)? else {
+        let Some(mut note) = store.get_note_full(clean_id)? else {
             return Ok(None);
         };
-        let _ = store.record_access(&[id.to_string()]);
+        let _ = store.record_access(&[clean_id.to_string()]);
+
+        if let Some(rel_path) = note.get("rel_path").and_then(|v| v.as_str()).map(String::from) {
+            if let Some(ctx_str) = VaultContext::load(&self.root)
+                .unwrap_or_default()
+                .resolve(&rel_path)
+            {
+                if let Some(obj) = note.as_object_mut() {
+                    obj.insert("context".into(), Value::String(ctx_str));
+                }
+            }
+        }
+
+        if line_slice_active {
+            let body = note.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let ls = slice_lines(body, eff_from, eff_max, eff_line_numbers);
+            if let Some(obj) = note.as_object_mut() {
+                obj.insert("body".into(), Value::String(ls.body));
+                obj.insert("total_lines".into(), json!(ls.total_lines));
+                obj.insert("from_line".into(), json!(ls.from_line));
+                obj.insert("to_line".into(), json!(ls.to_line));
+                obj.insert("truncated".into(), json!(ls.truncated));
+            }
+            return Ok(Some(note));
+        }
+
+        if eff_line_numbers {
+            let body = note.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let ls = slice_lines(body, None, None, true);
+            if let Some(obj) = note.as_object_mut() {
+                obj.insert("body".into(), Value::String(ls.body));
+            }
+        }
+
         if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
             let is_session = note.get("tier").and_then(|v| v.as_str()) == Some("session");
             if is_session {
                 let body = note.get("body").and_then(|v| v.as_str()).unwrap_or("");
                 let canon = store.load_canonicalizer()?;
-                let slice = slice_session_text(id, body, t, max_tokens.unwrap_or(1200), 2, &canon);
+                let slice =
+                    slice_session_text(clean_id, body, t, max_tokens.unwrap_or(1200), 2, &canon);
                 if let Some(obj) = note.as_object_mut() {
                     obj.insert("slice".into(), serde_json::to_value(slice)?);
                 }
             }
         }
         Ok(Some(note))
+    }
+
+    pub fn context_list(&self) -> Result<std::collections::BTreeMap<String, String>> {
+        Ok(VaultContext::load(&self.root)?.entries)
+    }
+
+    pub fn context_add(&self, prefix: &str, description: &str) -> Result<PathBuf> {
+        let mut ctx = VaultContext::load(&self.root)?;
+        ctx.add(prefix, description);
+        ctx.save(&self.root)
     }
 
     pub fn list_view(&self, kind: &str, project: Option<&str>) -> Result<Vec<Value>> {
@@ -869,4 +1050,56 @@ async fn http_get_bytes(base_url: &str, path: &str) -> Result<Vec<u8>> {
         anyhow::bail!("HTTP error from {host_port}{full_path}: {status_line}");
     }
     Ok(buf[split_pos + 4..].to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_path_range_handles_plain_from_from_count_and_windows_paths() {
+        assert_eq!(parse_path_range("lessons/foo"), ("lessons/foo", None, None));
+        assert_eq!(parse_path_range("lessons/foo:10"), ("lessons/foo", Some(10), None));
+        assert_eq!(
+            parse_path_range("lessons/foo:10:25"),
+            ("lessons/foo", Some(10), Some(25))
+        );
+        assert_eq!(
+            parse_path_range(r"C:\notes\foo.md"),
+            (r"C:\notes\foo.md", None, None)
+        );
+        assert_eq!(
+            parse_path_range(r"C:\notes\foo.md:3:5"),
+            (r"C:\notes\foo.md", Some(3), Some(5))
+        );
+        assert_eq!(
+            parse_path_range("C:/notes/foo.md:7"),
+            ("C:/notes/foo.md", Some(7), None)
+        );
+    }
+
+    #[test]
+    fn slice_lines_clamps_bounds_and_toggles_line_numbers() {
+        let body = "alpha\nbeta\ngamma\ndelta";
+
+        let s1 = slice_lines(body, Some(0), Some(2), true);
+        assert_eq!(s1.from_line, 1);
+        assert_eq!(s1.to_line, 2);
+        assert_eq!(s1.total_lines, 4);
+        assert!(s1.truncated);
+        assert_eq!(s1.body, "1: alpha\n2: beta");
+
+        let s2 = slice_lines(body, Some(3), Some(10), false);
+        assert_eq!(s2.from_line, 3);
+        assert_eq!(s2.to_line, 4);
+        assert_eq!(s2.total_lines, 4);
+        assert!(!s2.truncated);
+        assert_eq!(s2.body, "gamma\ndelta");
+
+        let s3 = slice_lines(body, Some(99), Some(5), true);
+        assert_eq!(s3.body, "");
+        assert_eq!(s3.total_lines, 4);
+        assert!(!s3.truncated);
+        assert_eq!(s3.to_line, 0);
+    }
 }

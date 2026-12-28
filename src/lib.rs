@@ -1,4 +1,5 @@
 pub mod atms;
+pub mod context;
 pub mod datalog;
 pub mod egraph;
 pub mod feedback;
