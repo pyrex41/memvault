@@ -1,3 +1,4 @@
+#![allow(clippy::unused_unit, clippy::clone_on_copy, clippy::let_unit_value, clippy::manual_is_multiple_of)]
 use ascent::ascent;
 
 // ATMS + reaching definitions. Stratified: assumption_active -> unsupported ->

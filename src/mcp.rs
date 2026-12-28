@@ -1,11 +1,11 @@
 use crate::feedback::FeedbackEntry;
-use crate::model::{NoteTier, SearchEngine, SearchQuery};
+use crate::model::{NoteTier, SearchEngine, SearchQuery, VaultMode};
 use crate::vault::VaultEngine;
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
-pub fn run_stdio_server(engine: &VaultEngine) -> Result<()> {
+pub fn run_stdio_server(engine: &VaultEngine, mode: VaultMode) -> Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -36,21 +36,30 @@ pub fn run_stdio_server(engine: &VaultEngine) -> Result<()> {
             continue;
         }
 
-        let response = match handle_method(engine, method, &params) {
+        let response = match handle_method(engine, mode, method, &params) {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err(e) => {
-                // Leave a breadcrumb whenever an agent hits friction, so the
-                // usage log records what confused or broke it.
-                let mut entry = FeedbackEntry::new("mcp", "error", e.to_string());
-                entry.context = Some(match params.get("name").and_then(|v| v.as_str()) {
-                    Some(tool) => format!("{method}: {tool}"),
-                    None => method.to_string(),
-                });
-                let _ = engine.leave_feedback(&entry);
+                let is_probe = matches!(
+                    method,
+                    "server/discover" | "resources/list" | "resources/templates/list" | "prompts/list"
+                );
+                if !is_probe {
+                    let mut entry = FeedbackEntry::new("mcp", "error", e.to_string());
+                    entry.context = Some(match params.get("name").and_then(|v| v.as_str()) {
+                        Some(tool) => format!("{method}: {tool}"),
+                        None => method.to_string(),
+                    });
+                    let _ = engine.leave_feedback(&entry);
+                }
+                let code = if is_probe || e.to_string().starts_with("unsupported MCP method:") {
+                    -32601
+                } else {
+                    -32000
+                };
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "error": { "code": -32000, "message": e.to_string() }
+                    "error": { "code": code, "message": e.to_string() }
                 })
             }
         };
@@ -62,18 +71,102 @@ pub fn run_stdio_server(engine: &VaultEngine) -> Result<()> {
     Ok(())
 }
 
-fn handle_method(engine: &VaultEngine, method: &str, params: &Value) -> Result<Value> {
-    match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "memvault", "version": "0.4.0" }
-        })),
-        "tools/list" => Ok(json!({
+/// Return the exact `tools/list` JSON payload exposed for the given `VaultMode`.
+pub fn tools_list_value(mode: VaultMode) -> Value {
+    let tool_search = json!({
+        "name": "search",
+        "description": "Search lessons and raw sessions with hybrid Tantivy + FTS5 ranking (hiding superseded/retracted lessons by default). An empty query returns recent sessions and live lessons.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Search text; empty string returns recent items" },
+                "project": { "type": "string" },
+                "tier": { "type": "string", "enum": ["lesson", "session"] },
+                "include_superseded": { "type": "boolean" },
+                "limit": { "type": "integer", "default": 10 }
+            },
+            "required": ["query"]
+        }
+    });
+    let tool_get = json!({
+        "name": "get",
+        "description": "Read a lesson or raw session by ID (auto-records ACT-R access). When target is provided on a session, attaches a backward causal slice within max_tokens.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "target": { "type": "string", "description": "Optional path, symbol, or lesson ID to causally slice a session" },
+                "max_tokens": { "type": "integer", "default": 1200 }
+            },
+            "required": ["id"]
+        }
+    });
+    let tool_remember = json!({
+        "name": "remember",
+        "description": "Save an atomic distilled lesson to lessons/<id>.md, silently running zero-LLM triage and returning possible_supersedes and possible_conflicts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "title": { "type": "string" },
+                "body": { "type": "string" },
+                "project": { "type": "string" },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "paths": { "type": "array", "items": { "type": "string" } },
+                "sources": { "type": "array", "items": { "type": "string" } },
+                "supersedes": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["id", "title", "body"]
+        }
+    });
+    let tool_log_session = json!({
+        "name": "log_session",
+        "description": "Archive a raw session transcript into raw/sessions/YYYY/MM/<id>.md (with optional summary) and re-index.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "title": { "type": "string" },
+                "body": { "type": "string" },
+                "summary": { "type": "string" },
+                "project": { "type": "string" },
+                "tags": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["id", "title", "body"]
+        }
+    });
+    let tool_leave_feedback = json!({
+        "name": "leave_feedback",
+        "description": "Append a comment, issue, frustration, or idea to _feedback/usage-log.md (excluded from search).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message": { "type": "string" },
+                "kind": {
+                    "type": "string",
+                    "enum": ["feedback", "issue", "frustration", "idea", "praise"],
+                    "default": "feedback"
+                },
+                "project": { "type": "string" },
+                "agent": { "type": "string" },
+                "context": { "type": "string" }
+            },
+            "required": ["message"]
+        }
+    });
+
+    match mode {
+        VaultMode::Raw => json!({
+            "tools": [tool_search, tool_get, tool_leave_feedback]
+        }),
+        VaultMode::Simple => json!({
+            "tools": [tool_search, tool_get, tool_remember, tool_log_session, tool_leave_feedback]
+        }),
+        VaultMode::Full => json!({
             "tools": [
                 {
                     "name": "search_lessons",
-                    "description": "Search active distilled lessons using Tantivy/FTS5 filtered through Datalog materialized views.",
+                    "description": "Search active distilled lessons using Tantivy/FTS5 filtered through Datalog/ATMS materialized views.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -100,16 +193,20 @@ fn handle_method(engine: &VaultEngine, method: &str, params: &Value) -> Result<V
                 },
                 {
                     "name": "get_note",
-                    "description": "Read a full lesson or raw session note by ID.",
+                    "description": "Read a full lesson or raw session note by ID (auto-records ACT-R access; optionally slices a session with target).",
                     "inputSchema": {
                         "type": "object",
-                        "properties": { "id": { "type": "string" } },
+                        "properties": {
+                            "id": { "type": "string" },
+                            "target": { "type": "string" },
+                            "max_tokens": { "type": "integer" }
+                        },
                         "required": ["id"]
                     }
                 },
                 {
                     "name": "record_lesson",
-                    "description": "Write an atomic distilled lesson to the Obsidian vault and refresh Datalog materialized views.",
+                    "description": "Write an atomic distilled lesson to the Obsidian vault and refresh materialized views.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -147,7 +244,7 @@ fn handle_method(engine: &VaultEngine, method: &str, params: &Value) -> Result<V
                 },
                 {
                     "name": "query_views",
-                    "description": "Query semantic Datalog materialized views (active, superseded, ungrounded, conflicts, project).",
+                    "description": "Query semantic Datalog/ATMS materialized views (active, superseded, ungrounded, conflicts, project, assumptions, live).",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -236,7 +333,7 @@ fn handle_method(engine: &VaultEngine, method: &str, params: &Value) -> Result<V
                 },
                 {
                     "name": "explain_fact",
-                    "description": "Explain why a fact is live, killed, or unsupported: ATMS justification chain (assumptions + source_turn_ids), supersedes edges, and contradictions.",
+                    "description": "Explain why a fact is live, killed, or unsupported: ATMS justification chain, supersedes edges, contradictions, and conflict blame.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -283,27 +380,26 @@ fn handle_method(engine: &VaultEngine, method: &str, params: &Value) -> Result<V
                         "required": ["session_id", "target"]
                     }
                 },
-                {
-                    "name": "leave_feedback",
-                    "description": "Append a comment, issue, frustration, or idea to the vault's append-only usage feedback log (_feedback/usage-log.md) so memvault can be improved.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "message": { "type": "string", "description": "What happened or what should be improved" },
-                            "kind": {
-                                "type": "string",
-                                "enum": ["feedback", "issue", "frustration", "idea", "praise"],
-                                "default": "feedback"
-                            },
-                            "project": { "type": "string" },
-                            "agent": { "type": "string", "description": "Which agent or harness left this note, e.g. claude-code" },
-                            "context": { "type": "string", "description": "Tool name, query, or error that prompted the note" }
-                        },
-                        "required": ["message"]
-                    }
-                }
+                tool_leave_feedback
             ]
+        }),
+    }
+}
+
+fn handle_method(
+    engine: &VaultEngine,
+    mode: VaultMode,
+    method: &str,
+    params: &Value,
+) -> Result<Value> {
+    match method {
+        "ping" => Ok(json!({})),
+        "initialize" => Ok(json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "memvault", "version": "0.5.0", "mode": mode.as_str() }
         })),
+        "tools/list" => Ok(tools_list_value(mode)),
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -332,15 +428,113 @@ fn str_vec(v: &Value, key: &str) -> Vec<String> {
 
 fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value> {
     match name {
-        "search_lessons" => {
-            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let project = args.get("project").and_then(|v| v.as_str()).map(|s| s.to_string());
+        // --- Unified raw/simple tool names ---
+        "search" => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let project = args
+                .get("project")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let tier = args
+                .get("tier")
+                .and_then(|v| v.as_str())
+                .map(NoteTier::from_str);
             let include_superseded = args
                 .get("include_superseded")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-            let search_engine = match args.get("engine").and_then(|v| v.as_str()).unwrap_or("hybrid") {
+            let hits = engine.search(&SearchQuery {
+                query,
+                tier,
+                project,
+                include_superseded,
+                engine: SearchEngine::Hybrid,
+                limit,
+            })?;
+            Ok(json!({ "hits": hits }))
+        }
+        "get" | "get_note" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() {
+                anyhow::bail!("{name} requires id");
+            }
+            let target = args.get("target").and_then(|v| v.as_str());
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32);
+            Ok(json!({ "note": engine.get_note(id, target, max_tokens)? }))
+        }
+        "remember" | "record_lesson" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("lesson");
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or(id);
+            let project = args.get("project").and_then(|v| v.as_str());
+            let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let tags = str_vec(args, "tags");
+            let aliases = str_vec(args, "aliases");
+            let paths = str_vec(args, "paths");
+            let symbols = str_vec(args, "symbols");
+            let sources = str_vec(args, "sources");
+            let supersedes = str_vec(args, "supersedes");
+            let contradicts = str_vec(args, "contradicts");
+            let assumptions = str_vec(args, "assumptions");
+            let out = engine.record_lesson(
+                id,
+                title,
+                project,
+                &tags,
+                &aliases,
+                &paths,
+                &symbols,
+                &sources,
+                &supersedes,
+                &contradicts,
+                &assumptions,
+                body,
+            )?;
+            Ok(json!({
+                "id": out.id,
+                "saved": out.path.display().to_string(),
+                "possible_supersedes": out.possible_supersedes,
+                "possible_conflicts": out.possible_conflicts,
+            }))
+        }
+        "log_session" | "archive_session" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("session");
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or(id);
+            let project = args.get("project").and_then(|v| v.as_str());
+            let summary = args.get("summary").and_then(|v| v.as_str());
+            let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let tags = str_vec(args, "tags");
+            let path = engine.archive_session(id, title, project, &tags, summary, body)?;
+            Ok(json!({ "saved": path.display().to_string() }))
+        }
+        // --- Full research tool names ---
+        "search_lessons" => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let project = args
+                .get("project")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let include_superseded = args
+                .get("include_superseded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let search_engine = match args
+                .get("engine")
+                .and_then(|v| v.as_str())
+                .unwrap_or("hybrid")
+            {
                 "tantivy" => SearchEngine::Tantivy,
                 "fts5" => SearchEngine::Fts5,
                 _ => SearchEngine::Hybrid,
@@ -356,7 +550,11 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value
             Ok(json!({ "hits": hits }))
         }
         "search_sessions" => {
-            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
             let hits = engine.search(&SearchQuery {
                 query,
@@ -368,55 +566,6 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value
             })?;
             Ok(json!({ "hits": hits }))
         }
-        "get_note" => {
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            Ok(json!({ "note": engine.get_note(id)? }))
-        }
-        "record_lesson" => {
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("lesson");
-            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or(id);
-            let project = args.get("project").and_then(|v| v.as_str());
-            let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
-            let aliases = str_vec(args, "aliases");
-            let paths = str_vec(args, "paths");
-            let symbols = str_vec(args, "symbols");
-            let out = engine.record_lesson(
-                id,
-                title,
-                project,
-                &str_vec(args, "tags"),
-                &aliases,
-                &paths,
-                &symbols,
-                &str_vec(args, "sources"),
-                &str_vec(args, "supersedes"),
-                &str_vec(args, "contradicts"),
-                &str_vec(args, "assumptions"),
-                body,
-            )?;
-            Ok(json!({
-                "id": out.id,
-                "saved": out.path.display().to_string(),
-                "possible_supersedes": out.possible_supersedes,
-                "possible_conflicts": out.possible_conflicts,
-            }))
-        }
-        "archive_session" => {
-            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("session");
-            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or(id);
-            let project = args.get("project").and_then(|v| v.as_str());
-            let summary = args.get("summary").and_then(|v| v.as_str());
-            let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
-            let path = engine.archive_session(
-                id,
-                title,
-                project,
-                &str_vec(&args, "tags"),
-                summary,
-                body,
-            )?;
-            Ok(json!({ "saved": path.display().to_string() }))
-        }
         "query_views" => {
             let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("active");
             let project = args.get("project").and_then(|v| v.as_str());
@@ -425,8 +574,14 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value
         }
         "timeline" => {
             let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("global");
-            let recent_leaves = args.get("recent_leaves").and_then(|v| v.as_u64()).unwrap_or(8) as u32;
-            let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let recent_leaves = args
+                .get("recent_leaves")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(8) as u32;
+            let max_chars = args
+                .get("max_chars")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
             let entries = engine.timeline(scope, recent_leaves, max_chars)?;
             Ok(json!({ "scope": scope, "entries": entries }))
         }
@@ -455,7 +610,10 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value
         "zoom_budget" => {
             let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("global");
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let max_tokens = args.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(2000) as u32;
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2000) as u32;
             engine.zoom_to_budget(scope, query, max_tokens)
         }
         "retract_assumption" => {
@@ -463,7 +621,10 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value
             if id.is_empty() {
                 anyhow::bail!("retract_assumption requires assumption_id");
             }
-            let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("retracted via MCP");
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("retracted via MCP");
             engine.retract_assumption(id, reason)
         }
         "explain_fact" => {
@@ -482,7 +643,10 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value
             let path = args.get("path").and_then(|v| v.as_str());
             let symbols = str_vec(args, "symbols");
             let scope = args.get("scope").and_then(|v| v.as_str());
-            let max_tokens = args.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(400) as u32;
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(400) as u32;
             let res = engine.check_invariants(path, &symbols, scope, max_tokens)?;
             Ok(serde_json::to_value(res)?)
         }
@@ -492,7 +656,10 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value
             if session_id.is_empty() || target.is_empty() {
                 anyhow::bail!("slice_session requires session_id and target");
             }
-            let max_tokens = args.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(1200) as u32;
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1200) as u32;
             let max_hops = args.get("max_hops").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
             let res = engine.slice_session(session_id, target, max_tokens, max_hops)?;
             Ok(serde_json::to_value(res)?)
@@ -504,12 +671,20 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value
             }
             let mut entry = FeedbackEntry::new(
                 "mcp",
-                args.get("kind").and_then(|v| v.as_str()).unwrap_or("feedback"),
+                args.get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("feedback"),
                 message,
             );
-            entry.project = args.get("project").and_then(|v| v.as_str()).map(String::from);
+            entry.project = args
+                .get("project")
+                .and_then(|v| v.as_str())
+                .map(String::from);
             entry.agent = args.get("agent").and_then(|v| v.as_str()).map(String::from);
-            entry.context = args.get("context").and_then(|v| v.as_str()).map(String::from);
+            entry.context = args
+                .get("context")
+                .and_then(|v| v.as_str())
+                .map(String::from);
             let path = engine.leave_feedback(&entry)?;
             Ok(json!({ "saved": path.display().to_string(), "entry": entry }))
         }

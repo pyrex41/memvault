@@ -18,6 +18,7 @@ impl NoteTier {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "lesson" => NoteTier::Lesson,
@@ -162,4 +163,23 @@ pub struct RebuildStats {
     pub pending_compactions: usize,
     pub live_facts: usize,
     pub atms_conflicts: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum VaultMode {
+    Raw,
+    #[default]
+    Simple,
+    Full,
+}
+
+impl VaultMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            VaultMode::Raw => "raw",
+            VaultMode::Simple => "simple",
+            VaultMode::Full => "full",
+        }
+    }
 }

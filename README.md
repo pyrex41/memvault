@@ -1,6 +1,6 @@
 # memvault
 
-**v0.4.0 — early software.** Expect rough edges. The Markdown is yours, and every index can be thrown away and rebuilt.
+**v0.5.0 — early software.** Expect rough edges. The Markdown is yours, and every index can be thrown away and rebuilt.
 
 memvault is a local-first memory workbench for AI agents, built on an Obsidian vault. Raw sessions are archived as Markdown and distilled into small, atomic lessons. Two search engines index the text, and a Datalog program works out which lessons are still true. A chronological zoom tree — inspired by UniiChat, without a hard byte cap — lets an agent pick up days or weeks of work without throwing the past away.
 
@@ -73,7 +73,7 @@ Add `.mem/` to your vault's `.gitignore` (or Syncthing's `.stignore`) so the Tan
 
 ## Wire it into your agent
 
-Every harness runs the same command — `memvault --vault <vault> mcp` — as a local stdio MCP server. Use absolute paths in config files; relative ones break when the agent starts in a different directory.
+Every harness runs the same command — `memvault --vault <vault> --mode <simple|full|raw> mcp` (or `MEMVAULT_MODE=...`) — as a local stdio MCP server, sharing a single `.mem/views.db` across all modes. Use absolute paths in config files; relative ones break when the agent starts in a different directory.
 
 MCP exposes seventeen tools:
 
@@ -407,3 +407,67 @@ Against the bundled `sample-vault`:
 ## License
 
 No license file is declared yet.
+
+## Modes (`--mode simple|full|raw`)
+
+One `memvault` binary serves three MCP tool surfaces against the **exact same vault and `.mem/views.db`** (no tables are dropped when switching modes):
+
+| Mode | MCP Tools | Purpose |
+| :--- | :--- | :--- |
+| `raw` | **3** (`search`, `get`, `leave_feedback`) | Minimal "data + search" baseline |
+| `simple` *(default)* | **5** (`search`, `get`, `remember`, `log_session`, `leave_feedback`) | Lean daily workflow with passive triage, causal slicing inside `get(id, target=...)`, and automatic ACT-R access reinforcement |
+| `full` | **17** (`search_lessons`, `search_sessions`, `get_note`, `record_lesson`, `archive_session`, `query_views`, `timeline`, `zoom`, `put_tree_node`, `pending_compactions`, `zoom_budget`, `retract_assumption`, `explain_fact`, `record_access`, `check_invariants`, `slice_session`, `leave_feedback`) | Complete research workbench (ATMS, e-graph aliases, monoidal zoom tree, Prolly tree sync) |
+
+Pass `--mode raw|simple|full` globally or set `MEMVAULT_MODE=raw|simple|full`. `tools/call` accepts both simple and full tool names while `tools/list` exposes strictly the active mode's schema.
+
+CLI shortcuts work in every mode:
+- `memvault search` (optional query; empty returns recent sessions + live lessons)
+- `memvault get <id> [--target <path|symbol>] [--max-tokens 1200]`
+- `memvault remember ...` (alias for `memvault add-lesson ...`)
+
+## Evaluating Modes
+
+### Layer A — Deterministic Offline Benchmark
+
+```bash
+cargo test --test eval_modes -- --nocapture
+```
+
+Seeds a synthetic vault (32 noisy multi-turn sessions, 12 lessons with transitive `supersedes:` chains, 2 retracted ATMS assumptions, 1 active conflict, and file-scoped `paths:` invariants) and prints a Markdown table comparing MCP schema overhead, Precision@3 / Recall@3, staleness leakage, context token efficiency, and guardrail hit rate.
+
+### Layer B — Live Agent A/B Runner
+
+```bash
+# Dry run (validates configs & prints commands)
+python3 eval/run_live.py --dry-run
+
+# OpenCode with free Nemotron model
+python3 eval/run_live.py --harness opencode --model opencode/nemotron-3.5-lightning-free --vault sample-vault
+
+# Claude Code
+python3 eval/run_live.py --harness claude --vault sample-vault
+```
+
+Writes a side-by-side Markdown report to `eval/results.md` with wall-clock time, tool calls, tokens/cost, expected hits, and `_feedback/usage-log.md` deltas.
+
+### Recorded Eval Results (`v0.5.0`)
+
+**Offline Benchmark (`cargo test --test eval_modes -- --nocapture`)**
+
+| Metric | `raw` (3 tools) | `simple` (5 tools) | `full` (17 tools) |
+| :--- | ---: | ---: | ---: |
+| MCP `tools/list` chars | 1386 | 2361 | 6665 |
+| MCP `tools/list` est. tokens | 347 | 591 | 1667 |
+| Retrieval Precision@3 | 0.33 | 0.33 | 0.33 |
+| Retrieval Recall@3 | 1.00 | 1.00 | 1.00 |
+| Top-5 staleness leakage | 39.1% | 0.0% | 0.0% |
+| Session/context tokens | 212 (full) | 99 (sliced) | 423 (zoom_budget<=800) |
+| Guardrail active/stale hits (`src/store.rs`) | n/a | 1/0 (via CLI/hook) | 1/0 (CLI/hook/MCP) |
+
+**Live OpenCode Eval (`opencode/nemotron-3.5-lightning-free`, `sample-vault`, 3 tasks × 3 modes, see `eval/results.md`)**
+
+| Mode | Total Time | Total Tool Calls | Total Tokens | Expected Hit | Feedback Errors | Cost |
+| :--- | ---: | ---: | ---: | :---: | ---: | ---: |
+| `raw` (3 tools) | 72.22s | 22 | 52,726 | 3/3 | 0 | $0.00 |
+| `simple` (5 tools) | 61.08s | 12 | 36,380 | 3/3 | 0 | $0.00 |
+| `full` (17 tools) | 64.72s | 8 | 29,864 | 3/3 | 0 | $0.00 |

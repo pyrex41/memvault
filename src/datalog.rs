@@ -1,3 +1,4 @@
+#![allow(clippy::unused_unit, clippy::clone_on_copy, clippy::let_unit_value, clippy::manual_is_multiple_of)]
 use crate::model::{NoteTier, ParsedNote, PendingCompaction};
 use ascent::ascent;
 

@@ -227,6 +227,9 @@ impl VaultEngine {
 
     pub fn search(&self, q: &SearchQuery) -> Result<Vec<SearchHit>> {
         let store = SqliteStore::open(&self.db_path())?;
+        if q.query.trim().is_empty() {
+            return store.list_recent(q.tier, q.project.as_deref(), q.limit);
+        }
         let fetch_limit = (q.limit * 4).max(20);
 
         let candidates = match q.engine {
@@ -277,9 +280,31 @@ impl VaultEngine {
         )
     }
 
-    pub fn get_note(&self, id: &str) -> Result<Option<Value>> {
-        let store = SqliteStore::open(&self.db_path())?;
-        store.get_note_full(id)
+    /// Fetch a note by ID, automatically recording ACT-R access. When `target`
+    /// is provided on a session note, attaches a backward causal slice under `slice`.
+    pub fn get_note(
+        &self,
+        id: &str,
+        target: Option<&str>,
+        max_tokens: Option<u32>,
+    ) -> Result<Option<Value>> {
+        let mut store = SqliteStore::open(&self.db_path())?;
+        let Some(mut note) = store.get_note_full(id)? else {
+            return Ok(None);
+        };
+        let _ = store.record_access(&[id.to_string()]);
+        if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            let is_session = note.get("tier").and_then(|v| v.as_str()) == Some("session");
+            if is_session {
+                let body = note.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                let canon = store.load_canonicalizer()?;
+                let slice = slice_session_text(id, body, t, max_tokens.unwrap_or(1200), 2, &canon);
+                if let Some(obj) = note.as_object_mut() {
+                    obj.insert("slice".into(), serde_json::to_value(slice)?);
+                }
+            }
+        }
+        Ok(Some(note))
     }
 
     pub fn list_view(&self, kind: &str, project: Option<&str>) -> Result<Vec<Value>> {
@@ -325,7 +350,7 @@ impl VaultEngine {
                     let max_tokens = if limit == 0 {
                         4000
                     } else {
-                        ((limit + 3) / 4).max(200) as u32
+                        limit.div_ceil(4).max(200) as u32
                     };
                     let slice = self.slice_session(&sid, fp, max_tokens, 2)?;
                     if let Some(obj) = res.as_object_mut() {

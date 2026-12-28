@@ -13,12 +13,19 @@ use std::sync::Arc;
 
 #[derive(Deserialize)]
 struct SearchParams {
+    #[serde(default)]
     q: String,
     tier: Option<String>,
     project: Option<String>,
     include_superseded: Option<bool>,
     engine: Option<String>,
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct GetNoteParams {
+    target: Option<String>,
+    max_tokens: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -206,8 +213,12 @@ async fn handle_search(
 async fn handle_get_note(
     State(engine): State<Arc<VaultEngine>>,
     Path(id): Path<String>,
+    Query(p): Query<GetNoteParams>,
 ) -> Result<Json<Value>, StatusCode> {
-    match engine.get_note(&id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
+    match engine
+        .get_note(&id, p.target.as_deref(), p.max_tokens)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
         Some(note) => Ok(Json(note)),
         None => Err(StatusCode::NOT_FOUND),
     }

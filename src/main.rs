@@ -5,7 +5,7 @@ use memvault::http;
 use memvault::import::import_claude_jsonl;
 use memvault::invariants::format_hook_output;
 use memvault::mcp;
-use memvault::model::{NoteTier, SearchEngine, SearchQuery};
+use memvault::model::{NoteTier, SearchEngine, SearchQuery, VaultMode};
 use memvault::vault::VaultEngine;
 use std::path::PathBuf;
 
@@ -15,6 +15,10 @@ struct Cli {
     /// Path to the Obsidian vault directory
     #[arg(long, env = "MEMVAULT_DIR", default_value = ".")]
     vault: PathBuf,
+
+    /// MCP tool surface mode: raw (3 tools) | simple (5 tools) | full (17 tools)
+    #[arg(long, env = "MEMVAULT_MODE", default_value = "simple", value_enum)]
+    mode: VaultMode,
 
     #[command(subcommand)]
     command: Commands,
@@ -26,8 +30,9 @@ enum Commands {
     Init,
     /// Rebuild Tantivy, SQLite FTS5, Datalog semantic + tree views, and Obsidian _views/
     Rebuild,
-    /// Search lessons or raw sessions
+    /// Search lessons and raw sessions (empty query returns recent items)
     Search {
+        #[arg(default_value = "")]
         query: String,
         #[arg(long)]
         tier: Option<String>,
@@ -40,8 +45,14 @@ enum Commands {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
-    /// Read a single note by ID
-    Get { id: String },
+    /// Read a single note by ID (auto-records ACT-R access; optionally slices a session with --target)
+    Get {
+        id: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        max_tokens: Option<u32>,
+    },
     /// Inspect a semantic Datalog view (active|superseded|ungrounded|conflicts|project|assumptions|live)
     Views {
         #[arg(long, default_value = "active")]
@@ -50,6 +61,7 @@ enum Commands {
         project: Option<String>,
     },
     /// Record an atomic distilled lesson and refresh views
+    #[command(alias = "remember")]
     AddLesson {
         #[arg(long)]
         id: String,
@@ -273,8 +285,12 @@ async fn main() -> Result<()> {
             })?;
             println!("{}", serde_json::to_string_pretty(&hits)?);
         }
-        Commands::Get { id } => {
-            let note = engine.get_note(&id)?;
+        Commands::Get {
+            id,
+            target,
+            max_tokens,
+        } => {
+            let note = engine.get_note(&id, target.as_deref(), max_tokens)?;
             println!("{}", serde_json::to_string_pretty(&note)?);
         }
         Commands::Views { kind, project } => {
@@ -474,7 +490,7 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Mcp => {
-            mcp::run_stdio_server(&engine)?;
+            mcp::run_stdio_server(&engine, cli.mode)?;
         }
         Commands::Serve { bind } => {
             http::serve(engine, &bind).await?;

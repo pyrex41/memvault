@@ -1,0 +1,5 @@
+{"id": "t1-wal-current", "prompt": "Using the memvault MCP tools, what is the current active recommendation for SQLite concurrency and busy timeout? Cite the lesson ID.", "expect_contains": ["sqlite-wal-and-busy-timeout"]}
+{"id": "t2-tantivy-writer", "prompt": "Using the memvault MCP tools, what lesson governs Tantivy IndexWriter usage in this vault? Cite the lesson ID.", "expect_contains": ["tantivy-single-writer"]}
+{"id": "t3-superseded-check", "prompt": "Using the memvault MCP tools, check whether sqlite-busy-timeout-old is superseded or still active, and explain which note replaced it.", "expect_contains": ["sqlite-wal-and-busy-timeout"]}
+{"id": "t4-save-lesson", "prompt": "Using the memvault MCP tools, search for any lesson about Tantivy, and then leave a short one-line feedback note (using leave_feedback) summarizing what you found.", "expect_contains": ["tantivy"]}
+{"id": "t5-recent-sessions", "prompt": "Using the memvault MCP tools, list the recent sessions or lessons stored in this vault and summarize the latest work.", "expect_contains": ["sqlite"]}

@@ -1,6 +1,6 @@
 [package]
 name = "memvault"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Local-first AI memory workbench over Obsidian: Tantivy + SQLite FTS5 + Ascent Datalog materialized views + UniiChat-style temporal zoom tree, exposed via CLI, MCP, and HTTP."
 
