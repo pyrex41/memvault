@@ -9,6 +9,8 @@ AI assistants forget everything the moment you start a new chat. `memvault` fixe
 - **Never gives outdated advice.** When you save a new rule that replaces an older one, `memvault` automatically hides the old one from search while keeping your history intact.
 - **Works across all your AI tools.** Teach something to Claude Code in the morning, and Claude Desktop or Goose already knows it in the afternoon.
 
+> **New here?** See the **[User Guide (`docs/guide.md`)](docs/guide.md)** for full setup steps, Claude Code hooks, and everyday workflow examples.
+
 ---
 
 ## How It Works (in 30 Seconds)
