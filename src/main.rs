@@ -52,6 +52,15 @@ enum Commands {
         target: Option<String>,
         #[arg(long)]
         max_tokens: Option<u32>,
+        /// Optional 1-indexed start line (also supports id:from[:count] suffix)
+        #[arg(long)]
+        from_line: Option<usize>,
+        /// Optional maximum number of lines to return
+        #[arg(long)]
+        max_lines: Option<usize>,
+        /// Prefix lines with 1-indexed line numbers (defaults true when slicing lines)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        line_numbers: Option<bool>,
     },
     /// Inspect a semantic Datalog view (active|superseded|ungrounded|conflicts|project|assumptions|live)
     Views {
@@ -223,12 +232,28 @@ enum Commands {
         #[arg(long, default_value_t = 2)]
         max_hops: usize,
     },
+    /// Manage hierarchical folder context strings in _context.yaml
+    Context {
+        #[command(subcommand)]
+        action: ContextAction,
+    },
     /// Run JSON-RPC 2.0 MCP server over stdio
     Mcp,
     /// Run HTTP API server
     Serve {
         #[arg(long, default_value = "127.0.0.1:7777")]
         bind: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContextAction {
+    /// List folder prefix descriptions from _context.yaml
+    List,
+    /// Add or update a folder prefix description in _context.yaml
+    Add {
+        prefix: String,
+        description: String,
     },
 }
 
@@ -289,8 +314,18 @@ async fn main() -> Result<()> {
             id,
             target,
             max_tokens,
+            from_line,
+            max_lines,
+            line_numbers,
         } => {
-            let note = engine.get_note(&id, target.as_deref(), max_tokens)?;
+            let note = engine.get_note_opts(
+                &id,
+                target.as_deref(),
+                max_tokens,
+                from_line,
+                max_lines,
+                line_numbers,
+            )?;
             println!("{}", serde_json::to_string_pretty(&note)?);
         }
         Commands::Views { kind, project } => {
@@ -489,6 +524,19 @@ async fn main() -> Result<()> {
             let res = engine.slice_session(&session_id, &target, max_tokens, max_hops)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
+        Commands::Context { action } => match action {
+            ContextAction::List => {
+                let entries = engine.context_list()?;
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            }
+            ContextAction::Add {
+                prefix,
+                description,
+            } => {
+                let path = engine.context_add(&prefix, &description)?;
+                println!("Saved context to {}", path.display());
+            }
+        },
         Commands::Mcp => {
             mcp::run_stdio_server(&engine, cli.mode)?;
         }

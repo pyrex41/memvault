@@ -229,16 +229,19 @@ claude mcp add --scope user memvault -- `
 
 - `memvault init` / `memvault rebuild` — create folders / rebuild indexes and Obsidian `_views/*.md`
 - `memvault search [query] [--tier lesson|session] [--project <name>] [--include-superseded]`
-- `memvault get <id> [--target <path|symbol>] [--max-tokens 1200]`
+- `memvault get <id[:from[:count]]> [--target <path|symbol>] [--max-tokens 1200] [--from-line N] [--max-lines M] [--line-numbers]`
 - `memvault remember --id <id> --title <t> --body <b> [--project <p>] [--path glob] [--symbol sym] [--sources s] [--supersedes old]` *(alias: `add-lesson`)*
 - `memvault log-session --id <id> --title <t> --body <b> [--summary <s>] [--project <p>]`
 - `memvault import-claude <path> [--project <name>]`
 - `memvault check-invariants --path <file> --scope <repo> [--format json|hook]`
+- `memvault context list` / `memvault context add <prefix> <description>` — manage folder context strings in `_context.yaml` (attached as `context` on search hits and `get` responses)
 - `memvault feedback "<msg>"` (or `--list`)
 - `memvault --mode raw|simple|full mcp` — run stdio MCP server
 - `memvault serve --bind 127.0.0.1:7777` — run local HTTP API
 
 ### HTTP Endpoints
+
+Requests are guarded against cross-origin and DNS-rebinding attacks (loopback allowed by default; configure `MEMVAULT_ALLOWED_ORIGINS` and `MEMVAULT_ALLOWED_HOSTS` as comma-separated allowlists, or `"*"` to disable origin checks; binding `0.0.0.0` with no `MEMVAULT_ALLOWED_HOSTS` disables host checks with a stderr warning).
 
 `GET /health`, `POST /rebuild`, `GET /search`, `GET /notes/:id?target=&max_tokens=`, `GET /views/:kind`, `POST /lessons`, `POST /sessions`, `POST /invariants/check`, `GET|POST /feedback`, plus full-mode endpoints (`/timeline`, `/zoom`, `/tree-nodes`, `/pending-compactions`, `/zoom-budget`, `/retract-assumption`, `/explain/:id`, `/record-access`, `/sessions/:id/slice`, `/sync/*`).
 

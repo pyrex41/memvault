@@ -96,7 +96,10 @@ pub fn tools_list_value(mode: VaultMode) -> Value {
             "properties": {
                 "id": { "type": "string" },
                 "target": { "type": "string", "description": "Optional path, symbol, or lesson ID to causally slice a session" },
-                "max_tokens": { "type": "integer", "default": 1200 }
+                "max_tokens": { "type": "integer", "default": 1200 },
+                "from_line": { "type": "integer", "description": "Optional 1-indexed starting line (also supports id:from[:count] suffix)" },
+                "max_lines": { "type": "integer", "description": "Optional maximum number of lines to return" },
+                "line_numbers": { "type": "boolean", "description": "Prefix returned lines with 1-indexed line numbers (defaults true when slicing lines)" }
             },
             "required": ["id"]
         }
@@ -199,7 +202,10 @@ pub fn tools_list_value(mode: VaultMode) -> Value {
                         "properties": {
                             "id": { "type": "string" },
                             "target": { "type": "string" },
-                            "max_tokens": { "type": "integer" }
+                            "max_tokens": { "type": "integer" },
+                            "from_line": { "type": "integer" },
+                            "max_lines": { "type": "integer" },
+                            "line_numbers": { "type": "boolean" }
                         },
                         "required": ["id"]
                     }
@@ -468,7 +474,16 @@ fn dispatch_tool(engine: &VaultEngine, name: &str, args: &Value) -> Result<Value
                 .get("max_tokens")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as u32);
-            Ok(json!({ "note": engine.get_note(id, target, max_tokens)? }))
+            let from_line = args
+                .get("from_line")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let max_lines = args
+                .get("max_lines")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let line_numbers = args.get("line_numbers").and_then(|v| v.as_bool());
+            Ok(json!({ "note": engine.get_note_opts(id, target, max_tokens, from_line, max_lines, line_numbers)? }))
         }
         "remember" | "record_lesson" => {
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("lesson");

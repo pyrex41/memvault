@@ -119,6 +119,8 @@ pub struct SearchHit {
     pub live: bool,
     pub sources: Vec<String>,
     pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
