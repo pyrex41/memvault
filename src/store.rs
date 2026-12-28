@@ -25,6 +25,8 @@ pub struct LiveLessonMeta {
     pub assumptions: Vec<String>,
 }
 
+pub type NoteMeta = (String, String, Option<String>, String);
+
 pub struct SqliteStore {
     conn: Connection,
 }
@@ -48,6 +50,7 @@ impl SqliteStore {
                 tier TEXT NOT NULL,
                 title TEXT NOT NULL,
                 project TEXT,
+                summary TEXT,
                 updated_at TEXT NOT NULL,
                 rel_path TEXT NOT NULL,
                 body TEXT NOT NULL
@@ -233,6 +236,16 @@ impl SqliteStore {
             "#,
         )?;
 
+        // Add summary column to pre-v0.5 notes tables (preserving all v0.4 tables).
+        let note_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(notes)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !note_cols.iter().any(|c| c == "summary") {
+            conn.execute("ALTER TABLE notes ADD COLUMN summary TEXT", [])?;
+        }
+
         // Add monoid columns to pre-v0.3 databases.
         let cols: Vec<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(tree_nodes)")?;
@@ -282,7 +295,7 @@ impl SqliteStore {
 
         {
             let mut ins_note = tx.prepare(
-                "INSERT INTO notes (id, tier, title, project, updated_at, rel_path, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO notes (id, tier, title, project, summary, updated_at, rel_path, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             let mut ins_tag = tx.prepare("INSERT OR IGNORE INTO note_tags (note_id, tag) VALUES (?1, ?2)")?;
             let mut ins_src = tx.prepare("INSERT OR IGNORE INTO note_sources (lesson_id, session_id) VALUES (?1, ?2)")?;
@@ -323,6 +336,7 @@ impl SqliteStore {
                     n.tier.as_str(),
                     n.title,
                     n.project,
+                    n.summary,
                     n.updated_at,
                     n.rel_path,
                     n.body
@@ -687,7 +701,101 @@ impl SqliteStore {
         Ok(out)
     }
 
-    pub fn get_note_meta(&self, id: &str) -> Result<Option<(String, String, Option<String>, String)>> {
+    /// Return recent session notes (using summary or body prefix) and live lessons
+    /// ordered by `updated_at DESC, id ASC`.
+    pub fn list_recent(
+        &self,
+        tier_filter: Option<NoteTier>,
+        project: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        let active_set = self.active_lesson_set()?;
+        let live_set = self.live_fact_set()?;
+        let project_set = match project {
+            Some(p) => Some(self.project_context_set(p)?),
+            None => None,
+        };
+        let sources_map = self.sources_map()?;
+
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT n.id, n.tier, n.title, n.project, n.rel_path, n.summary, n.body, n.updated_at
+            FROM notes n
+            WHERE n.tier = 'session'
+               OR (n.tier = 'lesson' AND n.id IN (SELECT fact_id FROM mv_live_facts))
+            ORDER BY n.updated_at DESC, n.id ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, tier, title, proj, rel_path, summary, body, _updated_at) = r?;
+            if let Some(tf) = tier_filter {
+                if tier != tf.as_str() {
+                    continue;
+                }
+            }
+            if let Some(p) = project {
+                if tier == "lesson" {
+                    if let Some(ref pset) = project_set {
+                        if !pset.contains(&id) {
+                            continue;
+                        }
+                    }
+                } else if proj.as_deref() != Some(p) {
+                    continue;
+                }
+            }
+            let snippet = summary
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    let s: String = body.chars().take(180).collect();
+                    s.replace('\n', " ")
+                });
+            let is_active = if tier == "lesson" {
+                active_set.contains(&id)
+            } else {
+                true
+            };
+            let is_live = if tier == "lesson" {
+                live_set.contains(&id)
+            } else {
+                true
+            };
+            out.push(SearchHit {
+                id: id.clone(),
+                tier,
+                title,
+                project: proj,
+                rel_path,
+                score: 0.0,
+                lexical_score: 0.0,
+                activation: 0.0,
+                active: is_active,
+                live: is_live,
+                sources: sources_map.get(&id).cloned().unwrap_or_default(),
+                snippet,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_note_meta(&self, id: &str) -> Result<Option<NoteMeta>> {
         let mut stmt = self
             .conn
             .prepare("SELECT tier, title, project, rel_path FROM notes WHERE id = ?1")?;
@@ -713,7 +821,7 @@ impl SqliteStore {
 
     pub fn get_note_full(&self, id: &str) -> Result<Option<serde_json::Value>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, tier, title, project, updated_at, rel_path, body FROM notes WHERE id = ?1",
+            "SELECT id, tier, title, project, summary, updated_at, rel_path, body FROM notes WHERE id = ?1",
         )?;
         let mut rows = stmt.query(params![id])?;
         if let Some(r) = rows.next()? {
@@ -727,14 +835,15 @@ impl SqliteStore {
                 "tier": r.get::<_, String>(1)?,
                 "title": r.get::<_, String>(2)?,
                 "project": r.get::<_, Option<String>>(3)?,
-                "updated_at": r.get::<_, String>(4)?,
-                "rel_path": r.get::<_, String>(5)?,
+                "summary": r.get::<_, Option<String>>(4)?,
+                "updated_at": r.get::<_, String>(5)?,
+                "rel_path": r.get::<_, String>(6)?,
                 "active": active,
                 "sources": sources,
                 "tags": tags,
                 "paths": paths,
                 "symbols": symbols,
-                "body": r.get::<_, String>(6)?,
+                "body": r.get::<_, String>(7)?,
             })))
         } else {
             Ok(None)
@@ -781,13 +890,20 @@ impl SqliteStore {
             if tier == "lesson" && !include_superseded && !is_live {
                 continue;
             }
-            if let Some(ref pset) = project_set {
-                if tier == "lesson" && !pset.contains(&id) {
+            if let Some(proj) = project_filter {
+                if tier == "lesson" {
+                    let in_ctx = project_set.as_ref().is_some_and(|pset| pset.contains(&id));
+                    let direct_match = include_superseded && project.as_deref() == Some(proj);
+                    if !in_ctx && !direct_match {
+                        continue;
+                    }
+                } else if project.as_deref() != Some(proj) {
                     continue;
                 }
             }
             let boost = activation.boost(&id);
-            let score = lexical_score * (1.0 + boost as f32);
+            let tier_boost = if tier == "lesson" { 1.05 } else { 1.0 };
+            let score = lexical_score * (1.0 + boost as f32) * tier_boost;
             hits.push(SearchHit {
                 id: id.clone(),
                 tier,
@@ -829,14 +945,14 @@ impl SqliteStore {
                         "retract_reason": r.get::<_, Option<String>>(6)?,
                     }))
                 })?;
-                return Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
             }
             "live" => {
                 let rows = self.query_strings("SELECT fact_id FROM mv_live_facts ORDER BY fact_id")?;
-                return Ok(rows
+                Ok(rows
                     .into_iter()
                     .map(|id| serde_json::json!({ "id": id }))
-                    .collect());
+                    .collect())
             }
             "active" => {
                 let mut stmt = self.conn.prepare(
@@ -1594,6 +1710,12 @@ impl SqliteStore {
     }
 }
 
+fn parse_ts_seconds(s: &str) -> i64 {
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.timestamp())
+        .unwrap_or_else(|_| Utc::now().timestamp())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1751,10 +1873,4 @@ mod tests {
         assert!(store.list_atms_conflicts().unwrap().is_empty());
         assert!(store.list_view("conflicts", None).unwrap().is_empty());
     }
-}
-
-fn parse_ts_seconds(s: &str) -> i64 {
-    DateTime::parse_from_rfc3339(s)
-        .map(|d| d.timestamp())
-        .unwrap_or_else(|_| Utc::now().timestamp())
 }

@@ -313,7 +313,7 @@ mod tests {
 
         let conflict_in = TriageInput {
             id: "disable-wal",
-            title: "Disable WAL mode".into(),
+            title: "Disable WAL mode",
             project: Some("memvault"),
             tags: &["sqlite".into(), "wal".into()],
             aliases: &[],
@@ -329,7 +329,7 @@ mod tests {
 
         let super_in = TriageInput {
             id: "wal-busy-timeout",
-            title: "Always enable WAL mode with busy_timeout".into(),
+            title: "Always enable WAL mode with busy_timeout",
             project: Some("memvault"),
             tags: &["sqlite".into(), "wal".into()],
             aliases: &[],

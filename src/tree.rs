@@ -100,7 +100,7 @@ pub fn render_timeline(
             // Pick the coarsest aligned parent node that stays within [0, detailed_start)
             for lvl in (1..=max_lvl).rev() {
                 let span = 1u32 << lvl;
-                if cursor % span == 0 && cursor + span <= detailed_start {
+                if cursor.is_multiple_of(span) && cursor + span <= detailed_start {
                     if let Some(n) = node_map.get(&(lvl, cursor)) {
                         chosen = Some(n.clone());
                         break;
@@ -181,7 +181,7 @@ pub fn zoom_node(
     if span == 0 || !span.is_power_of_two() {
         anyhow::bail!("span must be a positive power of two (got {span})");
     }
-    if start_seq % span != 0 {
+    if !start_seq.is_multiple_of(span) {
         anyhow::bail!("start_seq ({start_seq}) must be aligned to span ({span})");
     }
 
@@ -260,7 +260,7 @@ pub fn make_tree_node(scope: &str, level: u32, start_seq: u32, summary: &str) ->
         anyhow::bail!("level {level} exceeds max supported depth 16");
     }
     let span = 1u32 << level;
-    if start_seq % span != 0 {
+    if !start_seq.is_multiple_of(span) {
         anyhow::bail!("start_seq ({start_seq}) must be aligned to 2^level ({span})");
     }
     Ok(TreeNode {
@@ -317,7 +317,7 @@ pub fn tokens_from_chars(chars: usize) -> u32 {
     if chars == 0 {
         0
     } else {
-        ((chars + 3) / 4) as u32
+        chars.div_ceil(4) as u32
     }
 }
 
@@ -573,7 +573,7 @@ pub fn zoom_budget(
     // Synthetic level-0 leaves for uncompacted sessions.
     let live = store.live_fact_set()?;
     for (seq, sid) in &slot_map {
-        if !cover_index.contains_key(&(0, *seq)) {
+        if let std::collections::hash_map::Entry::Vacant(e) = cover_index.entry((0, *seq)) {
             let m = store.session_measure_with_live(sid, &live, &canon)?;
             let text = match store.get_note_meta(sid)? {
                 Some((_, title, _, _)) => format!("[uncompacted] {sid}: {title}"),
@@ -582,19 +582,16 @@ pub fn zoom_budget(
             let mut m = m;
             m.token_count = tokens_from_chars(text.chars().count());
             let relevance = score_node(&m, *seq, q_bloom);
-            cover_index.insert(
-                (0, *seq),
-                FrontierNode {
-                    level: 0,
-                    start_seq: *seq,
-                    span: 1,
-                    session_id: Some(sid.clone()),
-                    text,
-                    measure: m,
-                    kind: "uncompacted",
-                    relevance,
-                },
-            );
+            e.insert(FrontierNode {
+                level: 0,
+                start_seq: *seq,
+                span: 1,
+                session_id: Some(sid.clone()),
+                text,
+                measure: m,
+                kind: "uncompacted",
+                relevance,
+            });
         }
     }
 
