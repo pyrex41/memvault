@@ -7,7 +7,7 @@ use std::path::Path;
 use walkdir::WalkDir;
 
 /// Import Claude Code JSONL session logs (single `.jsonl` file or directory tree)
-/// into `raw/sessions/YYYY/MM/<id>.md` as full lossless transcripts.
+/// into `raw/sessions/YYYY/MM/<id>.md` as readable Markdown transcripts.
 pub fn import_claude_jsonl(
     engine: &VaultEngine,
     source_path: &Path,
@@ -111,7 +111,7 @@ pub fn import_claude_jsonl(
     Ok(imported_ids)
 }
 
-fn extract_text(content: Option<&Value>) -> String {
+pub(crate) fn extract_text(content: Option<&Value>) -> String {
     let Some(c) = content else {
         return String::new();
     };

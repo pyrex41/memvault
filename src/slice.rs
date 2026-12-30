@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 struct SessionChunk {
     idx: usize,
     text: String,
-    tokens: u32,
+    chars: usize,
     paths: HashSet<String>,
     symbols: HashSet<String>,
     errors: HashSet<String>,
@@ -110,7 +110,7 @@ fn split_chunks(body: &str) -> Vec<String> {
 }
 
 fn extract_chunk(idx: usize, text: String, canon: &Canonicalizer) -> SessionChunk {
-    let tokens = tokens_from_chars(text.chars().count());
+    let chars = text.chars().count();
     let mut paths = HashSet::new();
     for cap in path_re().captures_iter(&text) {
         if let Some(m) = cap.get(1) {
@@ -142,7 +142,7 @@ fn extract_chunk(idx: usize, text: String, canon: &Canonicalizer) -> SessionChun
     SessionChunk {
         idx,
         text,
-        tokens,
+        chars,
         paths,
         symbols,
         errors,
@@ -166,6 +166,23 @@ fn chunk_matches_target(chunk: &SessionChunk, target_raw: &str, target_members: 
         }
     }
     false
+}
+
+fn target_window(text: &str, target: &str, members: &[String], width: usize) -> String {
+    let found = std::iter::once(target.trim())
+        .chain(members.iter().map(String::as_str))
+        .filter(|term| !term.is_empty())
+        .find_map(|term| {
+            regex::RegexBuilder::new(&regex::escape(term))
+                .case_insensitive(true)
+                .build().ok()?.find(text)
+        });
+    let start = found.map_or(0, |m| {
+        let padding = width.saturating_sub(m.as_str().chars().count()) / 2;
+        text[..m.start()].chars().count().saturating_sub(padding)
+    });
+    let start = start.min(text.chars().count().saturating_sub(width));
+    text.chars().skip(start).take(width).collect()
 }
 
 /// Compute a backward Weiser-style causal slice of `session_body` targeting `target`.
@@ -232,76 +249,63 @@ pub fn slice_session_text(
     let mut candidates: Vec<(usize, usize)> = hop_of.into_iter().collect();
     candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
 
-    let mut chosen: Vec<(usize, usize)> = Vec::new();
-    let mut tokens_used = 0u32;
+    // Reserve separators before adding optional gap markers. The estimate
+    // applies to the assembled text, including all formatting.
+    let mut remaining = (max_tokens as usize).saturating_mul(4);
+    let mut chosen = Vec::new();
     for (idx, hop) in candidates {
-        let tok = chunks[idx].tokens;
-        if tokens_used + tok <= max_tokens || (chosen.is_empty() && max_tokens > 0) {
-            tokens_used += tok;
-            chosen.push((idx, hop));
+        if remaining == 0 {
+            break;
+        }
+        let c = &chunks[idx];
+        let cost = c.chars + if chosen.is_empty() { 0 } else { 2 };
+        if cost <= remaining {
+            remaining -= cost;
+            chosen.push((idx, hop, c.text.clone()));
+        } else if chosen.is_empty() {
+            let text = target_window(&c.text, target, &target_members, remaining);
+            chosen.push((idx, hop, text));
+            remaining = 0;
         }
     }
 
-    // Assemble selected chunks in chronological order with omission markers.
-    chosen.sort_by_key(|(idx, _)| *idx);
+    chosen.sort_by_key(|(idx, _, _)| *idx);
     let mut segments = Vec::new();
-    let mut assembled_parts = Vec::new();
-    let mut last_idx: Option<usize> = None;
-
-    for (idx, hop) in &chosen {
-        if let Some(prev) = last_idx {
-            if *idx > prev + 1 {
-                let omitted = idx - prev - 1;
-                let marker = format!("[... {omitted} unrelated turn(s) omitted ...]");
-                segments.push(SlicedSegment {
-                    chunk_idx: None,
-                    hop: None,
-                    tokens: tokens_from_chars(marker.chars().count()),
-                    omitted_turns: omitted,
-                    text: marker.clone(),
-                });
-                assembled_parts.push(marker);
-            }
-        } else if *idx > 0 {
-            let omitted = *idx;
-            let marker = format!("[... {omitted} unrelated turn(s) omitted ...]");
+    let mut next = 0;
+    let mut marker = |segments: &mut Vec<SlicedSegment>, omitted: usize| {
+        if omitted == 0 {
+            return;
+        }
+        let text = format!("[... {omitted} unrelated turn(s) omitted ...]");
+        let chars = text.chars().count();
+        if chars + 2 <= remaining {
+            remaining -= chars + 2;
             segments.push(SlicedSegment {
                 chunk_idx: None,
                 hop: None,
-                tokens: tokens_from_chars(marker.chars().count()),
+                tokens: tokens_from_chars(chars),
                 omitted_turns: omitted,
-                text: marker.clone(),
+                text,
             });
-            assembled_parts.push(marker);
         }
-        let c = &chunks[*idx];
-        segments.push(SlicedSegment {
-            chunk_idx: Some(*idx),
-            hop: Some(*hop),
-            tokens: c.tokens,
-            omitted_turns: 0,
-            text: c.text.clone(),
-        });
-        assembled_parts.push(c.text.clone());
-        last_idx = Some(*idx);
-    }
-
-    if let Some(prev) = last_idx {
-        if prev + 1 < total_chunks {
-            let omitted = total_chunks - prev - 1;
-            let marker = format!("[... {omitted} unrelated turn(s) omitted ...]");
-            segments.push(SlicedSegment {
-                chunk_idx: None,
-                hop: None,
-                tokens: tokens_from_chars(marker.chars().count()),
-                omitted_turns: omitted,
-                text: marker.clone(),
-            });
-            assembled_parts.push(marker);
-        }
-    }
-
+    };
     let selected_chunks = chosen.len();
+    for (idx, hop, text) in chosen {
+        marker(&mut segments, idx - next);
+        segments.push(SlicedSegment {
+            chunk_idx: Some(idx),
+            hop: Some(hop),
+            tokens: tokens_from_chars(text.chars().count()),
+            omitted_turns: 0,
+            text,
+        });
+        next = idx + 1;
+    }
+    if selected_chunks > 0 {
+        marker(&mut segments, total_chunks - next);
+    }
+    let assembled = segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n\n");
+    let tokens_used = tokens_from_chars(assembled.chars().count());
     let omitted_chunks = total_chunks.saturating_sub(selected_chunks);
 
     SessionSlice {
@@ -314,13 +318,26 @@ pub fn slice_session_text(
         omitted_chunks,
         max_hops,
         segments,
-        assembled: assembled_parts.join("\n\n"),
+        assembled,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assembled_budget_includes_markers_and_long_unicode_turns() {
+        let body = format!("### USER\nignore\n### ASSISTANT\n{}NEEDLE🌙\n### USER\nignore", "🌎".repeat(500));
+        for budget in 0..180 {
+            let slice = slice_session_text("log", &body, "needle", budget, 2, &Canonicalizer::default());
+            assert_eq!(slice.tokens_used, tokens_from_chars(slice.assembled.chars().count()));
+            assert!(slice.tokens_used <= budget);
+            if budget >= 2 {
+                assert!(slice.assembled.contains("NEEDLE"));
+            }
+        }
+    }
 
     #[test]
     fn causal_slice_keeps_dependency_chain_and_drops_unrelated_turns() {

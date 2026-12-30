@@ -1,5 +1,5 @@
 use crate::context::VaultContext;
-use crate::datalog::{evaluate_pending_compactions, evaluate_views, MaterializedViews};
+use crate::datalog::{evaluate_pending_compactions, MaterializedViews};
 use crate::invariants::{check_invariants, InvariantsResult};
 use crate::model::{
     ParsedNote, PendingCompaction, RebuildStats, SearchEngine, SearchHit, SearchQuery,
@@ -200,31 +200,42 @@ impl VaultEngine {
                 notes.push(parse_markdown_file(&self.root, entry.path())?);
             }
         }
+        notes.extend(crate::archive::scan(&self.root)?);
         Ok(notes)
     }
 
     pub fn rebuild(&self) -> Result<RebuildStats> {
         self.init_layout()?;
-        let notes = self.scan_notes()?;
-        let views = evaluate_views(&notes);
-        let slots = compute_session_slots(&notes);
+        self.index_notes(&self.scan_notes()?, true)
+    }
 
+    pub(crate) fn indexes_exist(&self) -> bool {
+        self.db_path().is_file() && self.tantivy_dir().join("meta.json").is_file()
+    }
+
+    pub(crate) fn index_notes(&self, notes: &[ParsedNote], replace: bool) -> Result<RebuildStats> {
         let mut store = SqliteStore::open(&self.db_path())?;
-        store.replace_semantic_all(&notes, &views)?;
+        let slots = if replace {
+            store.replace_notes(notes, None)?;
+            compute_session_slots(notes)
+        } else {
+            store.append_sessions(notes)?;
+            crate::tree::ordered_slots(store.ordered_sessions()?)
+        };
+        let (atms, views) = store.refresh_current()?;
         store.replace_session_slots(&slots)?;
-        seed_frontmatter_leaves(&store, &notes, &slots)?;
+        seed_frontmatter_leaves(&store, notes, &slots)?;
 
         let existing_keys = store.existing_tree_keys()?;
         let pending = evaluate_pending_compactions(&slots, &existing_keys);
         store.replace_pending_compactions(&pending)?;
 
-        let atms = store.refresh_atms()?;
         recompute_tree_measures(&mut store)?;
 
         let tantivy = TantivyIndex::open_or_create(&self.tantivy_dir())?;
-        tantivy.rebuild(&notes)?;
+        tantivy.index_notes(notes, replace)?;
 
-        self.export_obsidian_views(&store, &notes, &views)?;
+        self.export_obsidian_views(&store, &views)?;
 
         // Keep Prolly tree snapshot in sync when tree nodes exist.
         let _ = self.snapshot_prolly_with_store(&store);
@@ -244,29 +255,21 @@ impl VaultEngine {
     fn export_obsidian_views(
         &self,
         store: &SqliteStore,
-        notes: &[ParsedNote],
         views: &MaterializedViews,
     ) -> Result<()> {
         let views_dir = self.root.join("_views");
         fs::create_dir_all(&views_dir)?;
 
-        let live_set = store.live_fact_set()?;
-        let mut live_lessons: Vec<&ParsedNote> = notes
-            .iter()
-            .filter(|n| n.tier == crate::model::NoteTier::Lesson && live_set.contains(&n.id))
-            .collect();
-        live_lessons.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
-
         let mut active_md = String::from(
             "# Active Lessons (Materialized View)\n\n| Lesson | Project | Updated |\n| :--- | :--- | :--- |\n",
         );
-        for n in live_lessons {
+        for n in store.list_view("active", None)? {
             active_md.push_str(&format!(
                 "| [[{}]] — {} | {} | {} |\n",
-                n.id,
-                n.title.replace('|', "\\|"),
-                n.project.as_deref().unwrap_or("—"),
-                n.updated_at
+                n["id"].as_str().unwrap_or_default(),
+                n["title"].as_str().unwrap_or_default().replace('|', "\\|"),
+                n["project"].as_str().unwrap_or("—"),
+                n["updated_at"].as_str().unwrap_or_default()
             ));
         }
         fs::write(views_dir.join("active-lessons.md"), active_md)?;
@@ -343,18 +346,24 @@ impl VaultEngine {
         }
         let fetch_limit = (q.limit * 4).max(20);
 
+        let mut fts_rows = HashMap::new();
+        let mut ranked_fts = || -> Result<Vec<_>> {
+            let rows = store.fts5_candidates(&q.query, q.tier, fetch_limit)?;
+            Ok(rows.into_iter().map(|(id, score, row)| {
+                fts_rows.insert(id.clone(), row);
+                (id, score, String::new())
+            }).collect())
+        };
         let candidates = match q.engine {
             SearchEngine::Tantivy => {
                 let tantivy = TantivyIndex::open_or_create(&self.tantivy_dir())?;
                 tantivy.search(&q.query, fetch_limit)?
             }
-            SearchEngine::Fts5 => store.fts5_search(&q.query, q.tier, fetch_limit)?,
+            SearchEngine::Fts5 => ranked_fts()?,
             SearchEngine::Hybrid => {
                 let tantivy = TantivyIndex::open_or_create(&self.tantivy_dir())?;
                 let t_hits = tantivy.search(&q.query, fetch_limit).unwrap_or_default();
-                let f_hits = store
-                    .fts5_search(&q.query, q.tier, fetch_limit)
-                    .unwrap_or_default();
+                let f_hits = ranked_fts().unwrap_or_default();
 
                 let mut scores: HashMap<String, (f32, String)> = HashMap::new();
                 for (rank, (id, _, snip)) in t_hits.into_iter().enumerate() {
@@ -375,7 +384,7 @@ impl VaultEngine {
                     .into_iter()
                     .map(|(id, (s, snip))| (id, s, snip))
                     .collect();
-                merged.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                merged.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 merged
             }
         };
@@ -390,6 +399,11 @@ impl VaultEngine {
             q.limit,
         )?;
         for hit in &mut hits {
+            if hit.snippet.is_empty() {
+                if let Some(&row) = fts_rows.get(&hit.id) {
+                    hit.snippet = store.fts5_snippet(&q.query, row, &hit.id)?;
+                }
+            }
             hit.context = ctx.resolve(&hit.rel_path);
         }
         Ok(hits)
@@ -471,6 +485,8 @@ impl VaultEngine {
                 let slice =
                     slice_session_text(clean_id, body, t, max_tokens.unwrap_or(1200), 2, &canon);
                 if let Some(obj) = note.as_object_mut() {
+                    // Avoid returning the entire transcript alongside a targeted read.
+                    obj.insert("body".into(), Value::String(slice.assembled.clone()));
                     obj.insert("slice".into(), serde_json::to_value(slice)?);
                 }
             }
@@ -724,8 +740,8 @@ impl VaultEngine {
 
     /// Retract an assumption and cascade staleness through ATMS + reaching
     /// definitions. Markdown is never deleted; the assumption's status becomes
-    /// `retracted` in both SQLite and `_assumptions/<id>.md`, and only ATMS
-    /// views and tree measures are refreshed.
+    /// `retracted` in both SQLite and `_assumptions/<id>.md`, and derived
+    /// views are refreshed without reindexing transcript bodies.
     pub fn retract_assumption(&self, assumption_id: &str, reason: &str) -> Result<Value> {
         let mut store = SqliteStore::open(&self.db_path())?;
         let before = store.live_fact_set()?;
@@ -750,10 +766,9 @@ impl VaultEngine {
         fs::write(&md_path, md)?;
 
         if prev_status == "active" {
-            store.refresh_atms()?;
+            let (_, views) = store.refresh_current()?;
             recompute_tree_measures(&mut store)?;
-            // Keep Obsidian materialized conflict view in sync without full rebuild.
-            self.write_conflicts_md(&store)?;
+            self.export_obsidian_views(&store, &views)?;
         }
 
         let after = store.live_fact_set()?;

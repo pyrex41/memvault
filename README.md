@@ -1,229 +1,109 @@
 # memvault
 
-**Give your AI assistants a shared, long-term memory—stored as plain notes you own.**
+Search past conversations and keep project decisions available across AI tools.
+Memvault stores lessons as Markdown and can preserve original JSON and JSONL
+sessions alongside them. Run it from a terminal or connect an assistant through
+the Model Context Protocol (MCP).
 
-AI assistants forget everything the moment you start a new chat. `memvault` fixes that by connecting your AI tools (Claude Desktop, Claude Code, Goose, OpenCode, and more) to a single local folder of plain Markdown notes.
+[User guide](docs/guide.md) · [Connect an assistant](docs/guide.md#3-connect-your-ai-apps) · [Backup and recovery](docs/session-backup.md) · [CLI reference](#common-cli-commands)
 
-- **100% local & private.** No cloud account, no subscription, no API keys required.
-- **Plain files you can read and edit.** Open your memory folder in [Obsidian](https://obsidian.md) (or any text editor) to browse, edit, or delete what your AI remembers.
-- **Never gives outdated advice.** When you save a new rule that replaces an older one, `memvault` automatically hides the old one from search while keeping your history intact.
-- **Works across all your AI tools.** Teach something to Claude Code in the morning, and Claude Desktop or Goose already knows it in the afternoon.
+## Try it with a sample conversation
 
-> **New here?** See the **[User Guide (`docs/guide.md`)](docs/guide.md)** for full setup steps, Claude Code hooks, and everyday workflow examples.
-
----
-
-## How It Works (in 30 Seconds)
-
-`memvault` organizes your AI's memory into two simple folders:
-
-1. **Sessions (`raw/sessions/`)** — Full transcripts of past conversations, like a searchable archive.
-2. **Lessons (`lessons/`)** — Short, reusable takeaways distilled from those conversations, like sticky notes.
-
-When you ask your AI a question, it searches both your distilled lessons and your past conversations, automatically skips outdated lessons, and reads only the relevant parts so it stays fast and focused.
-
----
-
-## Choose Your Mode
-
-One `memvault` installation supports three modes. You can switch anytime without losing data:
-
-| Mode | Best for | What your AI gets |
-| :--- | :--- | :--- |
-| **`simple`** *(default)* | **Almost everyone** | **5 tools:** search, read, save a lesson, save a session, leave feedback. Fast, clean, and hard for the AI to misuse. |
-| **`raw`** | Minimalists / testing | **3 tools:** search, read, and leave feedback. Pure "search my past notes" with no automatic lesson-saving. |
-| **`full`** | Power users & researchers | **17 tools:** adds time-based summary trees, assumption tracking, conflict resolution, and peer-to-peer sync. |
-
----
-
-## Getting Started
-
-### Step 1: Install `memvault`
-
-**macOS / Linux:**
+From a checkout with a current stable [Rust toolchain](https://rustup.rs),
+run these commands in Bash or Zsh. The example uses a fresh temporary folder
+and requires no assistant, API key or remote account.
 
 ```sh
-cargo build --release
-mkdir -p ~/.local/bin
-cp target/release/memvault ~/.local/bin/memvault
+cargo build --locked --release
+export PATH="$PWD/target/release:$PATH"
+demo=$(mktemp -d)
+mkdir "$demo/exports"
+echo '[{"role":"user","content":"Where is the lunar probe?"},{"role":"assistant","content":"The lunar probe is in orbit."}]' > "$demo/exports/flight.json"
+
+memvault --vault "$demo/vault" ingest "$demo/exports" --project space
+memvault --vault "$demo/vault" search lunar --project space
+memvault --vault "$demo/vault" verify-archive
 ```
 
-*(Requires [Rust](https://rustup.rs). Nix users can run `nix develop --command cargo build --release`.)*
-
-### Step 2: Pick a Folder for Your Memory
-
-You can use an existing Obsidian vault or create a new folder (for example, `~/Obsidian/Vault`):
+Expect one search result with a `session-` ID. Run the ingest command again
+and look for `"unchanged":1` and `"indexed":0`. To explore lessons and
+corrections, copy the included sample vault into the same temporary folder.
 
 ```sh
-# Tell memvault where your folder lives (add to ~/.zshrc, ~/.bashrc, or ~/.config/fish/config.fish)
-export MEMVAULT_DIR="$HOME/Obsidian/Vault"
-export PATH="$HOME/.local/bin:$PATH"
-
-# Set up the folders and build the search index
-memvault init
-memvault rebuild
+cp -R sample-vault "$demo/sample"
+memvault --vault "$demo/sample" rebuild
+memvault --vault "$demo/sample" search "sqlite busy timeout"
 ```
 
-*(Optional: Already use Claude Code? Pull in all your past conversations at once with `memvault import-claude ~/.claude/projects`.)*
+## Choose how to save a conversation
 
-### Step 3: Connect Your AI App
+| Goal | Command | What you keep |
+| --- | --- | --- |
+| Save a takeaway | `memvault remember --id … --title … --body …` | An editable Markdown lesson |
+| Write a session by hand | `memvault log-session --id … --title … --body …` | A Markdown transcript |
+| Convert Claude Code logs | `memvault import-claude ./exports` | Readable Markdown from selected turns |
+| Preserve specific exports | `memvault archive-session flight.json chat.jsonl` | Original files and manifests |
+| Watch a folder every minute | `memvault ingest ./exports --watch 60` | A searchable snapshot for each distinct file version |
 
-#### Claude Desktop (Cowork)
+Set `MEMVAULT_DIR` or pass `--vault <folder>` before the command. Otherwise
+Memvault uses the current directory. See the [installation guide](docs/guide.md#full-setup-walkthrough)
+for a persistent setup.
 
-1. Open your Claude Desktop config file:
-   - **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
-   - **Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
-2. Add `memvault` (replace `YOUR_USER` with your username):
-   ```json
-   {
-     "mcpServers": {
-       "memvault": {
-         "command": "/Users/YOUR_USER/.local/bin/memvault",
-         "args": ["--vault", "/Users/YOUR_USER/Obsidian/Vault", "mcp"]
-       }
-     }
-   }
-   ```
-3. Quit and reopen Claude Desktop. You'll see 5 `memvault` tools ready to use.
-
-#### Claude Code
+### Watch an export folder
 
 ```sh
-claude mcp add --scope user memvault -- \
-  "$HOME/.local/bin/memvault" --vault "$HOME/Obsidian/Vault" mcp
+memvault --vault ./vault ingest ./exports --watch 60
 ```
 
-#### Tell Your AI How to Use Its Memory
+The watcher runs in the foreground until stopped. Omit `--watch 60` for a
+single pass. After the first build, changed files update both search indexes.
+Each changed file is read in full, so successive snapshots of a growing log
+can contain the same turns. [Input formats and examples](docs/guide.md#session-archives)
+explain which fields are searchable and how to recover the exact original.
 
-Paste this short block into your AI's custom instructions (`CLAUDE.md`, Cowork instructions, `AGENTS.md`, or `.goosehints`):
+**Review the source folder before importing.** Originals are plaintext and can
+include sensitive fields absent from search results. Connected assistants can
+read indexed content. Choose what to share or sync.
 
-```markdown
-## Shared Memory (memvault)
-- Before starting a non-trivial task, call `search` to check past lessons and sessions.
-- Call `get(id)` to read a note. For long past sessions, pass `target` (a topic or filename) to read only the relevant parts.
-- When we solve something worth remembering, call `remember` to save a short lesson. If it replaces an older lesson, link it with `supersedes`.
-- At the end of a major session, call `log_session` with a brief summary.
-- If a memory tool is confusing or fails, call `leave_feedback` so we can improve it.
-```
+### Find a decision and its source
 
----
+Search combines SQLite FTS5 and Tantivy results. Use `--project` or `--tier`
+to narrow the results. A lesson can link to its source sessions and supersede
+an older decision. Default search hides withdrawn and superseded lessons.
+Use `--include-superseded` to investigate earlier decisions.
 
-## Try It Right Now (Sample Vault)
+For a long session, use `memvault get <id> --target lunar --max-tokens 64`
+to read an excerpt. The budget estimates four Unicode characters per token
+and covers the excerpt, including separators and omission markers. Omit
+`--target` to read the full indexed text.
 
-Want to see it work before touching your own files? Run these commands against the included `sample-vault`:
+### Back up and restore
 
-```sh
-# Build the index
-cargo run -- --vault ./sample-vault rebuild
+`memvault backup-plan` prints a verified inventory of session originals and
+manifests. Your chosen tools handle encryption and remote storage. Compare a
+restored vault with the saved inventory using `backup-plan --check plan.json`.
+Markdown lessons and other vault files require separate coverage.
 
-# Search for a topic (automatically hides the outdated 1000ms rule!)
-cargo run -- --vault ./sample-vault search "sqlite busy timeout"
+See [external backup and encryption](docs/session-backup.md) for the complete
+workflow. For [multi-machine sync](docs/guide.md#story-6-multi-machine-sync--feedback-breadcrumbs),
+keep `.mem/` local to each machine and run `memvault rebuild` after syncing.
 
-# Browse recent sessions and active lessons
-cargo run -- --vault ./sample-vault search
-```
+## Connect an assistant
 
----
+Point your MCP client at the installed binary with absolute paths. For example,
+the default server command is `memvault --vault /path/to/vault mcp`.
 
-## Syncing Across Computers
+| Mode | Tools | Use it for |
+| --- | ---: | --- |
+| `simple` (default) | 5 | Search, read, save lessons and sessions, leave feedback |
+| `raw` | 3 | Search, read and leave feedback |
+| `full` | 17 | Specialized tools for assumptions, conflicts, timelines and targeted reads |
 
-Because your memory is just a folder of plain Markdown files, you can sync it with **iCloud Drive, Dropbox, Syncthing, or Git**.
+The mode changes the MCP tool list. File ingestion, backup plans and restoring
+originals are CLI operations. See [client configurations](docs/guide.md#3-connect-your-ai-apps)
+and [Claude Code hooks](docs/guide.md#setting-up-claude-code-hooks).
 
-Just exclude the `.mem/` folder from syncing (for example, add `.mem/` to `.gitignore` or `.stignore`). `.mem/` only holds the local search index—each computer rebuilds it automatically from your notes.
-
----
-
-## Developer & Power-User Reference
-
-<details>
-<summary><strong>Other AI Harnesses (Goose, OpenCode, Claude Code Hooks)</strong></summary>
-
-### Goose (`~/.config/goose/config.yaml`)
-
-```yaml
-extensions:
-  memvault:
-    name: memvault
-    type: stdio
-    cmd: /Users/YOUR_USER/.local/bin/memvault
-    args: ["--vault", "/Users/YOUR_USER/Obsidian/Vault", "--mode", "simple", "mcp"]
-    enabled: true
-```
-
-### OpenCode (`~/.config/opencode/opencode.json`)
-
-```json
-{
-  "mcp": {
-    "memvault": {
-      "type": "local",
-      "command": ["/Users/YOUR_USER/.local/bin/memvault", "--vault", "/Users/YOUR_USER/Obsidian/Vault", "--mode", "simple", "mcp"],
-      "enabled": true
-    }
-  }
-}
-```
-
-### Claude Code Hooks (`~/.claude/settings.json`)
-
-Wire `hooks/claude-pre-edit.sh` as a `PreToolUse` hook to automatically remind Claude of file-specific lessons before it edits sensitive files—using zero MCP tool slots (it automatically scopes checks to the current git repo name):
-
-```json
-{
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Edit|Write",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "MEMVAULT_DIR=/abs/path/to/vault /abs/path/to/memvault/hooks/claude-pre-edit.sh"
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "memvault rebuild >/dev/null 2>&1 || true"
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-</details>
-
-<details>
-<summary><strong>Windows Setup</strong></summary>
-
-Requires [rustup](https://rustup.rs) (`x86_64-pc-windows-msvc`) and Visual Studio Build Tools (*Desktop development with C++*).
-
-```powershell
-cargo build --release
-$BinDir = "$env:USERPROFILE\.local\bin"
-New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-Copy-Item .\target\release\memvault.exe "$BinDir\memvault.exe"
-[Environment]::SetEnvironmentVariable("MEMVAULT_DIR", "$env:USERPROFILE\Obsidian\Vault", "User")
-```
-
-Then run `memvault init`, `memvault rebuild`, and register with Claude Code:
-
-```powershell
-claude mcp add --scope user memvault -- `
-  "$env:USERPROFILE\.local\bin\memvault.exe" --vault "$env:USERPROFILE\Obsidian\Vault" mcp
-```
-
-*Tip:* Don't share `.mem/` between Windows and WSL2 over `/mnt/c`—keep separate `.mem/` folders or use `memvault serve`.
-
-</details>
-
-<details>
-<summary><strong>CLI Commands & HTTP API</strong></summary>
+## Developer reference
 
 ### Common CLI Commands
 
@@ -238,6 +118,10 @@ claude mcp add --scope user memvault -- `
 - `memvault feedback "<msg>"` (or `--list`)
 - `memvault --mode raw|simple|full mcp` — run stdio MCP server
 - `memvault serve --bind 127.0.0.1:7777` — run local HTTP API
+- `memvault archive-session <files...> [--project <name>] [--no-rebuild]`
+- `memvault ingest <directory> [--project <name>] [--watch <seconds>] [--rescan]`
+- `memvault verify-archive` / `memvault restore-session <id> <output>`
+- `memvault backup-plan [--check <file>]`
 
 ### HTTP Endpoints
 
@@ -245,7 +129,6 @@ Requests are guarded against cross-origin and DNS-rebinding attacks (loopback al
 
 `GET /health`, `POST /rebuild`, `GET /search`, `GET /notes/:id?target=&max_tokens=`, `GET /views/:kind`, `POST /lessons`, `POST /sessions`, `POST /invariants/check`, `GET|POST /feedback`, plus full-mode endpoints (`/timeline`, `/zoom`, `/tree-nodes`, `/pending-compactions`, `/zoom-budget`, `/retract-assumption`, `/explain/:id`, `/record-access`, `/sessions/:id/slice`, `/sync/*`).
 
-</details>
 
 <details>
 <summary><strong>Architecture Under the Hood</strong></summary>
@@ -263,6 +146,10 @@ Requests are guarded against cross-origin and DNS-rebinding attacks (loopback al
 <summary><strong>Running the Benchmarks</strong></summary>
 
 ```sh
+# Release tests and synthetic long-session search timings
+cargo test --locked --release
+python3 eval/long_sessions.py target/release/memvault
+
 # Fast deterministic offline benchmark
 cargo test --test eval_modes -- --nocapture
 

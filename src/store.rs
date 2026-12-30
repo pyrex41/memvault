@@ -271,6 +271,14 @@ impl SqliteStore {
         notes: &[ParsedNote],
         views: &MaterializedViews,
     ) -> Result<()> {
+        self.replace_notes(notes, Some(views))
+    }
+
+    pub(crate) fn replace_notes(
+        &mut self,
+        notes: &[ParsedNote],
+        initial_views: Option<&MaterializedViews>,
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute_batch(
             r#"
@@ -293,6 +301,42 @@ impl SqliteStore {
             "#,
         )?;
 
+        Self::insert_notes(&tx, notes.iter())?;
+        if let Some(views) = initial_views {
+            Self::insert_views(&tx, views)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn append_sessions(&mut self, notes: &[ParsedNote]) -> Result<()> {
+        // A previous attempt may have committed SQLite before Tantivy failed.
+        let mut missing = Vec::new();
+        for note in notes {
+            if let Some((tier, _, _, path)) = self.get_note_meta(&note.id)? {
+                anyhow::ensure!(tier == "session" && path == note.rel_path, "duplicate note ID {}", note.id);
+            } else {
+                missing.push(note);
+            }
+        }
+        let tx = self.conn.transaction()?;
+        Self::insert_notes(&tx, missing)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn ordered_sessions(&self) -> Result<Vec<(String, Option<String>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project FROM notes WHERE tier='session' ORDER BY updated_at, id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn insert_notes<'a>(
+        tx: &rusqlite::Transaction<'_>,
+        notes: impl IntoIterator<Item = &'a ParsedNote>,
+    ) -> Result<()> {
         {
             let mut ins_note = tx.prepare(
                 "INSERT INTO notes (id, tier, title, project, summary, updated_at, rel_path, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -404,6 +448,10 @@ impl SqliteStore {
             }
         }
 
+        Ok(())
+    }
+
+    fn insert_views(tx: &rusqlite::Transaction<'_>, views: &MaterializedViews) -> Result<()> {
         {
             let mut ins_active = tx.prepare("INSERT INTO mv_active_lessons (note_id) VALUES (?1)")?;
             for id in &views.active_lessons {
@@ -426,8 +474,6 @@ impl SqliteStore {
                 ins_conf.execute(params![a, b])?;
             }
         }
-
-        tx.commit()?;
         Ok(())
     }
 
@@ -675,30 +721,56 @@ impl SqliteStore {
         tier: Option<NoteTier>,
         limit: usize,
     ) -> Result<Vec<(String, f32, String)>> {
+        self.fts5_candidates(query, tier, limit)?
+            .into_iter()
+            .map(|(id, score, row)| {
+                let snippet = self.fts5_snippet(query, row, &id)?;
+                Ok((id, score, snippet))
+            })
+            .collect()
+    }
+
+    pub(crate) fn fts5_candidates(
+        &self,
+        query: &str,
+        tier: Option<NoteTier>,
+        limit: usize,
+    ) -> Result<Vec<(String, f32, i64)>> {
         let mut stmt = self.conn.prepare(
-            r#"
-            SELECT f.id, -bm25(notes_fts) AS score, snippet(notes_fts, 2, '[', ']', '...', 24) AS snip
-            FROM notes_fts f
-            JOIN notes n ON n.id = f.id
-            WHERE notes_fts MATCH ?1
-              AND (?2 IS NULL OR n.tier = ?2)
-            ORDER BY bm25(notes_fts)
-            LIMIT ?3
-            "#,
+            "SELECT f.id, -f.rank, f.rowid
+             FROM notes_fts f
+             JOIN notes n ON n.id = f.id
+             WHERE notes_fts MATCH ?1 AND (?2 IS NULL OR n.tier = ?2)
+             ORDER BY f.rank, f.id
+             LIMIT ?3",
         )?;
-        let tier_str = tier.map(|t| t.as_str().to_string());
-        let rows = stmt.query_map(params![query, tier_str, limit as i64], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, f64>(1)? as f32,
-                r.get::<_, String>(2)?,
-            ))
+        let rows = stmt.query_map(params![query, tier.map(|t| t.as_str()), limit as i64], |r| {
+            Ok((r.get(0)?, r.get::<_, f64>(1)? as f32, r.get(2)?))
         })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn fts5_snippet(&self, query: &str, row: i64, id: &str) -> Result<String> {
+        // FTS5 snippet scores overlapping windows for every occurrence.
+        // For long logs, take context around the first native FTS match instead.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT CASE WHEN length(CAST(body AS BLOB)) > 16384
+                THEN highlight(notes_fts, 2, char(30), char(31))
+                ELSE snippet(notes_fts, 2, '[', ']', '...', 24) END,
+                length(CAST(body AS BLOB)) > 16384
+             FROM notes_fts WHERE notes_fts MATCH ?1 AND rowid = ?2 AND id = ?3",
+        )?;
+        let (text, long): (String, bool) =
+            stmt.query_row(params![query, row, id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if !long {
+            return Ok(text);
         }
-        Ok(out)
+        let at = text.find('\x1e').unwrap_or(0);
+        let start = text[..at].char_indices().rev().nth(79).map_or(0, |(i, _)| i);
+        let end = text[start..].char_indices().nth(256).map_or(text.len(), |(i, _)| start + i);
+        let excerpt = text[start..end].replace('\x1e', "[").replace('\x1f', "]");
+        Ok(format!("{}{}{}", if start > 0 { "..." } else { "" }, excerpt,
+            if end < text.len() { "..." } else { "" }))
     }
 
     /// Return recent session notes (using summary or body prefix) and live lessons
@@ -969,7 +1041,7 @@ impl SqliteStore {
                     SELECT n.id, n.title, n.project, n.rel_path, n.updated_at
                     FROM mv_active_lessons m
                     JOIN notes n ON n.id = m.note_id
-                    ORDER BY n.updated_at DESC
+                    ORDER BY n.updated_at DESC, n.id
                     "#,
                 )?;
                 let rows = stmt.query_map([], |r| {
@@ -1149,13 +1221,21 @@ impl SqliteStore {
     }
 
     pub fn refresh_atms(&mut self) -> Result<AtmsViews> {
-        let input = self.load_atms_input()?;
-        let views = evaluate_atms(&input);
-        self.replace_atms_views(&views)?;
-        Ok(views)
+        Ok(self.refresh_current()?.0)
     }
 
     pub fn replace_atms_views(&mut self, views: &AtmsViews) -> Result<()> {
+        self.persist_current_views(views)?;
+        Ok(())
+    }
+
+    pub(crate) fn refresh_current(&mut self) -> Result<(AtmsViews, MaterializedViews)> {
+        let atms = evaluate_atms(&self.load_atms_input()?);
+        let views = self.persist_current_views(&atms)?;
+        Ok((atms, views))
+    }
+
+    fn persist_current_views(&mut self, views: &AtmsViews) -> Result<MaterializedViews> {
         let tx = self.conn.transaction()?;
         tx.execute_batch(
             r#"
@@ -1192,8 +1272,40 @@ impl SqliteStore {
                 s.execute(params![scope, a, b, assumption_id])?;
             }
         }
+        // Recompute graph reachability from live lessons. A withdrawn bridge
+        // must not continue to propagate its project to linked lessons.
+        let pairs = |sql: &str| -> rusqlite::Result<Vec<(String, String)>> {
+            let mut stmt = tx.prepare(sql)?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect()
+        };
+        let mut graph = crate::datalog::MemoryDatalog::default();
+        for (id, tier) in pairs(
+            "SELECT id, tier FROM notes WHERE tier='session'
+             OR (tier='lesson' AND id IN (SELECT fact_id FROM mv_live_facts))",
+        )? {
+            if tier == "session" {
+                graph.session.push((id,));
+            } else {
+                graph.lesson.push((id,));
+            }
+        }
+        graph.project_rel = pairs("SELECT id, project FROM notes WHERE project IS NOT NULL")?;
+        graph.links = pairs("SELECT from_id, to_id FROM note_links")?;
+        graph.derived_from = pairs("SELECT lesson_id, session_id FROM note_sources")?;
+        graph.contradicts = pairs("SELECT fact_a, fact_b FROM nogoods")?;
+        let mut current = crate::datalog::materialize(graph);
+        current.superseded_lessons.clone_from(&views.killed_facts);
+        tx.execute_batch(
+            "DELETE FROM mv_active_lessons;
+             DELETE FROM mv_superseded_lessons;
+             DELETE FROM mv_project_context;
+             DELETE FROM mv_ungrounded_lessons;
+             DELETE FROM mv_conflict_pairs;",
+        )?;
+        Self::insert_views(&tx, &current)?;
         tx.commit()?;
-        Ok(())
+        Ok(current)
     }
 
     pub fn add_nogood(&self, fact_x: &str, fact_y: &str) -> Result<()> {

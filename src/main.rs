@@ -180,6 +180,38 @@ enum Commands {
         #[arg(required = true)]
         ids: Vec<String>,
     },
+    /// Preserve a JSON or JSONL transcript and index its readable turns
+    ArchiveSession {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        project: Option<String>,
+        /// Save snapshots now and run rebuild separately
+        #[arg(long)]
+        no_rebuild: bool,
+    },
+    /// Ingest new or changed JSON and JSONL files recursively
+    Ingest {
+        source: PathBuf,
+        #[arg(long)]
+        project: Option<String>,
+        /// Repeat in the foreground every N seconds
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+        watch: Option<u64>,
+        /// Read all source bytes even if size and modification time match
+        #[arg(long)]
+        rescan: bool,
+    },
+    /// Print a verified inventory for external encryption and remote backup
+    BackupPlan {
+        /// Require an exact match with a previously exported inventory
+        #[arg(long, value_name = "FILE")]
+        check: Option<PathBuf>,
+    },
+    /// Verify the original bytes of every archived session
+    VerifyArchive,
+    /// Recover an archived transcript without overwriting an existing file
+    RestoreSession { id: String, output: PathBuf },
     /// Import Claude Code JSONL transcripts (file or directory) into raw/sessions/
     ImportClaude {
         path: PathBuf,
@@ -447,6 +479,62 @@ async fn main() -> Result<()> {
         Commands::RecordAccess { ids } => {
             let n = engine.record_access(&ids)?;
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "recorded": n }))?);
+        }
+        Commands::ArchiveSession { paths, project, no_rebuild } => {
+            let mut saved = Vec::new();
+            let mut failed = 0;
+            for path in paths {
+                match memvault::archive::save(&engine.root, &path, project.clone()) {
+                    Ok(entry) => saved.push(entry),
+                    Err(error) => {
+                        eprintln!("{}: {error:#}", path.display());
+                        failed += 1;
+                    }
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&saved)?);
+            if !no_rebuild && !saved.is_empty() {
+                engine.rebuild()?;
+            }
+            anyhow::ensure!(failed == 0, "{failed} session file(s) failed to archive");
+        }
+        Commands::BackupPlan { check } => {
+            let plan = memvault::archive::backup_plan(&engine.root)?;
+            if let Some(path) = check {
+                let expected: serde_json::Value = serde_json::from_reader(std::fs::File::open(path)?)?;
+                anyhow::ensure!(plan == expected, "archive differs from the supplied backup plan");
+                println!("Archive matches the supplied backup plan");
+            } else {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            }
+        }
+        Commands::Ingest { source, project, watch, rescan } => {
+            let mut force = rescan;
+            loop {
+                match memvault::ingest::ingest(&engine, &source, project.as_deref(), force) {
+                    Ok(report) => {
+                        force = false;
+                        println!("{}", serde_json::to_string(&report)?);
+                        if watch.is_none() {
+                            anyhow::ensure!(report.failed == 0, "some inputs failed to ingest");
+                            break;
+                        }
+                    }
+                    Err(error) if watch.is_some() => eprintln!("ingest failed: {error:#}"),
+                    Err(error) => return Err(error),
+                }
+                if let Some(seconds) = watch {
+                    tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                }
+            }
+        }
+        Commands::VerifyArchive => {
+            let entries = memvault::archive::verify(&engine.root)?;
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+        }
+        Commands::RestoreSession { id, output } => {
+            memvault::archive::restore(&engine.root, &id, &output)?;
+            println!("Restored {id} to {}", output.display());
         }
         Commands::ImportClaude { path, project } => {
             let ids = import_claude_jsonl(&engine, &path, project.as_deref())?;

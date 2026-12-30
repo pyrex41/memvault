@@ -24,6 +24,9 @@ ascent! {
     // Reaching definitions: a fact is killed when a supported fact supersedes it.
     killed(old) <-- supersedes(new_f, old), !unsupported(new_f);
 
+    // A supported descendant still replaces ancestors through a withdrawn step.
+    killed(older) <-- killed(mid), supersedes(mid, older);
+
     // ATMS: a fact is unsupported if any required assumption is retracted.
     unsupported(f) <-- justified_by(f, a, _), !assumption_active(a);
 
