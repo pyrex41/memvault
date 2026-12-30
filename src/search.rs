@@ -46,9 +46,18 @@ impl TantivyIndex {
     }
 
     pub fn rebuild(&self, notes: &[ParsedNote]) -> Result<()> {
+        self.index_notes(notes, true)
+    }
+
+    pub(crate) fn index_notes(&self, notes: &[ParsedNote], replace: bool) -> Result<()> {
         let mut writer = self.index.writer(50_000_000)?;
-        writer.delete_all_documents()?;
+        if replace {
+            writer.delete_all_documents()?;
+        }
         for n in notes {
+            if !replace {
+                writer.delete_term(tantivy::Term::from_field_text(self.f_id, &n.id));
+            }
             let tags_joined = n.tags.join(" ");
             writer.add_document(doc!(
                 self.f_id => n.id.as_str(),

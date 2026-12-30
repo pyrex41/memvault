@@ -16,15 +16,21 @@ pub fn compute_session_slots(notes: &[ParsedNote]) -> Vec<(String, u32, String)>
         .collect();
     sessions.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)));
 
+    ordered_slots(sessions.into_iter().map(|n| (n.id.clone(), n.project.clone())))
+}
+
+pub(crate) fn ordered_slots(
+    sessions: impl IntoIterator<Item = (String, Option<String>)>,
+) -> Vec<(String, u32, String)> {
     let mut slots = Vec::new();
     let mut project_counters: HashMap<String, u32> = HashMap::new();
 
-    for (global_seq, s) in sessions.iter().enumerate() {
-        slots.push(("global".to_string(), global_seq as u32, s.id.clone()));
-        if let Some(ref proj) = s.project {
+    for (global_seq, (id, project)) in sessions.into_iter().enumerate() {
+        slots.push(("global".to_string(), global_seq as u32, id.clone()));
+        if let Some(ref proj) = project {
             let scope = format!("project:{proj}");
             let counter = project_counters.entry(scope.clone()).or_insert(0);
-            slots.push((scope, *counter, s.id.clone()));
+            slots.push((scope, *counter, id.clone()));
             *counter += 1;
         }
     }

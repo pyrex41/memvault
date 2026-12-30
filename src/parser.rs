@@ -76,6 +76,15 @@ pub fn parse_markdown_file(vault_root: &Path, abs_path: &Path) -> Result<ParsedN
         None => Frontmatter::default(),
     };
 
+    build_note(abs_path, rel_path, fm, body)
+}
+
+pub(crate) fn build_note(
+    abs_path: &Path,
+    rel_path: String,
+    fm: Frontmatter,
+    body: &str,
+) -> Result<ParsedNote> {
     let stem = abs_path
         .file_stem()
         .and_then(|s| s.to_str())

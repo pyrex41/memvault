@@ -2,7 +2,7 @@
 
 A practical walkthrough for setting up `memvault`, wiring hooks, and using shared AI memory across everyday workflows.
 
-If you just want the 3-step install, see the [README](../README.md). This guide goes deeper into **how you actually live with it day to day**.
+For a quick trial with disposable sample data, start with the [README](../README.md).
 
 ---
 
@@ -10,6 +10,8 @@ If you just want the 3-step install, see the [README](../README.md). This guide 
 
 1. [What Lives in Your Vault](#what-lives-in-your-vault)
 2. [Full Setup Walkthrough](#full-setup-walkthrough)
+   - [Session archives](#session-archives)
+   - [Watching exports and verifying backups](session-backup.md)
 3. [Setting Up Claude Code Hooks](#setting-up-claude-code-hooks)
 4. [Everyday Workflow Examples (User Stories)](#everyday-workflow-examples-user-stories)
    - [Story 1: Teach Once, Remember Everywhere](#story-1-teach-once-remember-everywhere)
@@ -25,62 +27,119 @@ If you just want the 3-step install, see the [README](../README.md). This guide 
 
 ## What Lives in Your Vault
 
-Everything important is plain Markdown you can open in Obsidian or any text editor:
+Memvault keeps editable notes, original exports and local application state in separate locations.
 
 ```text
-~/Obsidian/Vault/
-├── lessons/               # Short, reusable takeaways ("always set busy_timeout=5000")
-├── raw/sessions/YYYY/MM/  # Full archived conversation transcripts
-├── _assumptions/          # World-state assumptions (used in --mode full)
-├── _views/                # Auto-generated Obsidian dashboards (active, conflicts, ungrounded)
-├── _feedback/             # Append-only usage-log.md (excluded from search)
-└── .mem/                  # Local disposable search indexes (safe to delete & ignore in Git)
+vault/
+├── lessons/                Markdown lessons
+├── raw/sessions/           Markdown transcripts
+│   └── archive/            Original JSON or JSONL snapshots and manifests
+├── _assumptions/           Recorded assumptions and retractions
+├── _views/                 Generated Markdown dashboards
+├── _feedback/              Feedback excluded from search
+└── .mem/                   Local indexes, access history, tree nodes and ingestion state
 ```
 
-> **Rule of thumb:** Back up or sync everything **except** `.mem/`. Running `memvault rebuild` recreates `.mem/` and `_views/` from your Markdown at any time.
-
----
+Back up your source files. The [archive inventory](session-backup.md) covers
+only session originals and their manifests. A rebuild regenerates search
+indexes and dashboards from Markdown and archived sessions. Access history
+and manually created tree summaries can exist only in `.mem/`.
 
 ## Full Setup Walkthrough
 
 ### 1. Build and install
 
+Run these commands from a checkout with current stable [Rust](https://rustup.rs).
+On macOS or Linux, install the release binary in your user directory.
+
 ```sh
-cargo build --release
-mkdir -p ~/.local/bin
-cp target/release/memvault ~/.local/bin/memvault
+cargo build --release --locked
+mkdir -p "$HOME/.local/bin"
+cp target/release/memvault "$HOME/.local/bin/"
 ```
 
-Add your vault path and binary folder to your shell config:
+With Nix, use `nix develop --command cargo build --release --locked` for the build.
+Set the vault and executable paths in your shell profile. For Bash or Zsh use
 
 ```sh
-# bash / zsh (~/.bashrc or ~/.zshrc)
 export MEMVAULT_DIR="$HOME/Obsidian/Vault"
 export PATH="$HOME/.local/bin:$PATH"
+```
 
-# fish (~/.config/fish/config.fish)
+For fish use
+
+```fish
 set -gx MEMVAULT_DIR "$HOME/Obsidian/Vault"
 fish_add_path "$HOME/.local/bin"
 ```
 
-### 2. Initialize and optionally import past conversations
+<details>
+<summary><strong>Windows Setup</strong></summary>
+
+Requires [rustup](https://rustup.rs) (`x86_64-pc-windows-msvc`) and Visual Studio Build Tools (*Desktop development with C++*).
+
+```powershell
+cargo build --release --locked
+$BinDir = "$env:USERPROFILE\.local\bin"
+New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+Copy-Item .\target\release\memvault.exe "$BinDir\memvault.exe"
+[Environment]::SetEnvironmentVariable("MEMVAULT_DIR", "$env:USERPROFILE\Obsidian\Vault", "User")
+```
+
+Add `$BinDir` to your user PATH and open a new PowerShell session.
+
+</details>
+
+### 2. Initialize your vault
 
 ```sh
 memvault init
-
-# Optional: import existing Claude Code JSONL transcripts
-memvault import-claude ~/.claude/projects --project myrepo
-
-# Build search indexes and _views/*.md
 memvault rebuild
+memvault search
 ```
 
-Verify it works right away:
+An empty vault returns an empty list. An explicit `--vault` takes precedence
+over `MEMVAULT_DIR`. Without either setting, commands operate in the current directory.
+
+### Session archives
+
+To try a round trip, run the [README example](../README.md#try-it-with-a-sample-conversation)
+first. Continue in the same Bash or Zsh session. This example uses Python 3 to
+select the only session ID in the temporary vault.
 
 ```sh
-memvault search               # Lists recent sessions and active lessons
-memvault search "sqlite"      # Hybrid search across lessons & sessions
+ID=$(memvault --vault "$demo/vault" verify-archive | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["id"])')
+memvault --vault "$demo/vault" get "$ID" --target lunar --max-tokens 64
+memvault --vault "$demo/vault" restore-session "$ID" "$demo/recovered.json"
+cmp "$demo/exports/flight.json" "$demo/recovered.json"
 ```
+
+A successful `cmp` prints nothing. Restore verifies the snapshot and refuses
+to overwrite an existing file. A targeted read returns indexed text. Restore
+returns the exact original bytes, including unindexed fields and line endings.
+
+**Supported exports**
+
+- JSON accepts one message, an array, or an object with a `messages` or `turns` array.
+- JSONL expects one object per nonblank line. A malformed line fails the file.
+- Messages can appear directly or inside `message` or `payload`. Memvault indexes
+  readable user, assistant, system and tool turns with string content or text
+  blocks. At least one readable turn is required.
+
+**Choosing an import method**
+
+- `archive-session a.json b.jsonl --project space` stores both files and rebuilds
+  once. Add `--no-rebuild` to index later with `memvault rebuild`. Valid files
+  remain saved if another input fails. Check the exit status and stderr.
+- `ingest ./exports --project space --watch 60` checks a dedicated folder
+  recursively. Read the [watcher and recovery guide](session-backup.md) for
+  retries, rescan behavior and storage costs.
+- `import-claude ./exports --project space` converts selected Claude Code turns
+  to Markdown. Use the archive commands when you need exact originals.
+
+Identical bytes share one BLAKE3 session ID. A conflicting project assignment
+is rejected. Changed files receive new IDs. Preserve the entire snapshot directory,
+including its manifest. Avoid editing archived files in place.
 
 ### 3. Connect your AI apps
 
@@ -306,7 +365,7 @@ If any active lesson in the current repo matches `src/store.rs` (via `paths: ["s
    ```sh
    memvault get 2026-12-27-debug-search --target enrich_hits --max-tokens 800
    ```
-2. `memvault` computes a **backward causal slice** starting from turns mentioning `enrich_hits`, walking backward through shared file paths, symbols, and error codes, and dropping unrelated turns with `[... N unrelated turn(s) omitted ...]` markers.
+2. Memvault starts at turns mentioning `enrich_hits` and follows shared paths, symbols and errors backward. In a targeted session read, `body` and `slice.assembled` contain the same excerpt. The estimate covers one copy including gap markers and separators. Metadata and JSON formatting add overhead. A line range takes precedence over `--target`.
 3. On the same call, `memvault` automatically records an access event so frequently read notes naturally bubble up in future searches.
 
 ---
@@ -324,30 +383,21 @@ If any active lesson in the current repo matches `src/store.rs` (via `paths: ["s
    # Retract the assumption (saved to _assumptions/nfs-mount.md)
    memvault retract-assumption nfs-mount --reason "migrated to local NVMe"
    ```
-2. `memvault` keeps every Markdown file intact, marks `_assumptions/nfs-mount.md` as `status: retracted`, cascades staleness to every dependent lesson, re-activates anything those lessons had previously superseded, and updates `_views/conflicts.md`.
+2. Memvault marks the assumption as retracted and refreshes the active, project and conflict views. Given revisions A → B → C, withdrawing support for B leaves a supported C current. If C then loses support, A becomes active again if its own assumptions still hold.
 3. Even if you delete `.mem/` and rebuild on another machine, the retraction stays in effect because it lives in Markdown.
 
 ---
 
 ### Story 6: Multi-Machine Sync & Feedback Breadcrumbs
 
-**Everyday sync (recommended):** Put your vault in Syncthing, iCloud Drive, Dropbox, or Git, and ignore `.mem/`:
+Sync only the source files you intend to share. Review plaintext transcripts
+before copying them to another device. Exclude `.mem/` and generated `_views/`
+from live sync. Run `memvault rebuild` on each receiving machine after files
+finish syncing. Keep independent backups so a synced deletion is recoverable.
 
-```gitignore
-.mem/
-```
-
-Each machine rebuilds its own fast local index from the Markdown.
-
-**Optional peer sync (Power Users, `--mode full`):**
-
-```sh
-# Machine A
-memvault --vault ~/Obsidian/Vault serve --bind 100.x.y.z:7777
-
-# Machine B
-memvault --vault ~/Obsidian/Vault sync-tree pull --url http://100.x.y.z:7777
-```
+The optional `sync-tree pull` command transfers summary tree changes between
+peers. Use the [archive recovery procedure](session-backup.md) to move original
+JSON or JSONL snapshots.
 
 **Logging friction for later improvement:** Whenever an agent or human hits a confusing search result or missing feature:
 
@@ -367,8 +417,8 @@ All three modes share the **exact same vault and `.mem/views.db`**—switching m
 | Mode | MCP Tools | Schema Overhead | Best When |
 | :--- | ---: | ---: | :--- |
 | **`simple`** *(default)* | 5 | ~591 est. tokens | Daily coding and writing with Claude Code, Cowork, OpenCode, or Goose |
-| **`raw`** | 3 | ~347 est. tokens | You want pure read-only search + feedback without agents saving lessons |
-| **`full`** | 17 | ~1,667 est. tokens | You want ATMS assumption tracking, conflict blame, zoom trees, or Prolly peer sync |
+| **`raw`** | 3 | ~347 est. tokens | You want search, reads and feedback without lesson creation |
+| **`full`** | 17 | ~1,667 est. tokens | You want ATMS assumption tracking, conflict blame, zoom trees, or targeted session slices |
 
 *(In our `sample-vault` evaluation with `opencode/nemotron-3.5-lightning-free`, `simple` was the fastest overall and cut tool calls nearly in half vs `raw`, while `full` used the fewest total tokens on view-heavy questions.)*
 
@@ -379,5 +429,6 @@ All three modes share the **exact same vault and `.mem/views.db`**—switching m
 - **Search seems stale after editing files outside `memvault`:** run `memvault rebuild`.
 - **MCP tool shows disconnected or can't find notes:** make sure your config uses **absolute paths** for both the `memvault` binary and `--vault`.
 - **Hooks don't trigger in Claude Code:** run `chmod +x hooks/claude-pre-edit.sh` and double-check `MEMVAULT_DIR` is set in the hook command.
-- **Want a completely fresh index:** delete `.mem/` inside your vault and run `memvault rebuild` (your Markdown notes and `_assumptions/` retractions are untouched).
+- **A changed export is missing.** Run `memvault ingest ./exports --rescan` to read files even when size and modification time match. Check stderr for malformed inputs.
+- **The search index needs rebuilding.** Start with `memvault rebuild`. Before replacing `.mem/`, stop writers and preserve a copy if you need access history or tree summaries.
 - **Windows + WSL2:** don't share the same `.mem/` directory across `/mnt/c` (SQLite WAL and Tantivy mmap conflict over 9P). Keep separate `.mem/` folders or run `memvault serve` on one side.

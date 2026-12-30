@@ -93,6 +93,10 @@ pub fn evaluate_views(notes: &[ParsedNote]) -> MaterializedViews {
         }
     }
 
+    materialize(prog)
+}
+
+pub(crate) fn materialize(mut prog: MemoryDatalog) -> MaterializedViews {
     prog.run();
 
     let mut active_lessons: Vec<String> = prog.active_lesson.into_iter().map(|(x,)| x).collect();

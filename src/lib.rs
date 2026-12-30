@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod atms;
 pub mod context;
 pub mod datalog;
@@ -5,6 +6,7 @@ pub mod egraph;
 pub mod feedback;
 pub mod http;
 pub mod import;
+pub mod ingest;
 pub mod invariants;
 pub mod mcp;
 pub mod model;
